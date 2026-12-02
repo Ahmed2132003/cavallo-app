@@ -65,8 +65,12 @@ from functools import reduce
 from operator import and_
 from typing import Any, Optional
 
-from django.contrib.postgres.search import SearchQuery, SearchRank
-from django.db.models import F, FloatField, Q, QuerySet, Value
+from django.contrib.postgres.search import (
+    SearchQuery,
+    SearchRank,
+    TrigramWordSimilarity,
+)
+from django.db.models import Case, F, FloatField, Q, QuerySet, Value, When
 from django.db.models.functions import Cast, Coalesce
 
 from businesses.models import BusinessProfile
@@ -142,6 +146,45 @@ def _rank_expression(search_query) -> Coalesce:
         Value(0.0),
         output_field=FloatField(),
     )
+
+
+# Relevance score = full-text rank + typo-tolerant trigram similarity
+# + small boosts. Featured is only a TIE-BREAK boost now: before, every
+# featured account sorted ABOVE better matches.
+TRIGRAM_MATCH_THRESHOLD = 0.4  # word similarity needed to count as a typo match
+TRIGRAM_WEIGHT = 0.5
+NAME_MATCH_BOOST = 0.3  # every query word appears in the name
+NAME_EXACT_BOOST = 0.5  # the name IS the query (case-insensitive)
+NAME_PREFIX_BOOST = 0.15  # the name STARTS with the query
+FEATURED_BOOST = 0.05
+INTEREST_BOOST = 0.1  # category is one of the user's top categories
+
+
+def _trigram(text: str, field: str):
+    """pg_trgm word similarity as float8 (see 0001_pg_trgm migration)."""
+    return Cast(TrigramWordSimilarity(text, field), FloatField())
+
+
+def _boost(condition: Q, amount: float) -> Case:
+    return Case(
+        When(condition, then=Value(amount)),
+        default=Value(0.0),
+        output_field=FloatField(),
+    )
+
+
+def _score_expression(*, name_field, featured_field, name_text, boost_q):
+    score = (
+        F("rank")
+        + F("trgm") * Value(TRIGRAM_WEIGHT)
+        + _boost(_contains_every_token(name_text, (name_field,)), NAME_MATCH_BOOST)
+        + _boost(Q(**{f"{name_field}__iexact": name_text}), NAME_EXACT_BOOST)
+        + _boost(Q(**{f"{name_field}__istartswith": name_text}), NAME_PREFIX_BOOST)
+        + _boost(Q(**{featured_field: True}), FEATURED_BOOST)
+    )
+    if boost_q is not None:
+        score = score + _boost(boost_q, INTEREST_BOOST)
+    return Cast(score, FloatField())
 
 
 @dataclass(frozen=True)
@@ -221,6 +264,9 @@ def _rows_after(
             **{secondary_field: cursor.secondary, "id__lt": cursor.object_id}
         )
 
+    if is_featured_field is None:
+        # Relevance mode: the score already includes the featured boost.
+        return same_secondary_tiebreak
     if cursor.is_featured:
         return Q(**{is_featured_field: False}) | (
             Q(**{is_featured_field: True}) & same_secondary_tiebreak
@@ -272,17 +318,34 @@ def build_product_queryset(filters: SearchFilters) -> QuerySet:
     return qs
 
 
-def _fetch_business_entries(filters, *, search_query, mode, cursor, limit, text=None):
+def _fetch_business_entries(
+    filters, *, search_query, mode, cursor, limit, text=None, boost_category_ids=()
+):
     if limit <= 0:
         return []
     qs = build_business_queryset(filters)
-    if search_query is not None:
-        qs = qs.filter(
+    relevance = search_query is not None
+    if relevance:
+        boost_q = (
+            Q(category_id__in=boost_category_ids) if boost_category_ids else None
+        )
+        qs = qs.annotate(
+            rank=_rank_expression(search_query),
+            trgm=_trigram(text or "", "business_name"),
+        ).filter(
             Q(search_vector=search_query)
             | _contains_every_token(text or "", ("business_name", "description"))
-        ).annotate(rank=_rank_expression(search_query))
-        qs = qs.order_by("-is_featured_effective", "-rank", "-id")
-        secondary_field = "rank"
+            | Q(trgm__gte=TRIGRAM_MATCH_THRESHOLD)
+        )
+        qs = qs.annotate(
+            score=_score_expression(
+                name_field="business_name",
+                featured_field="is_featured_effective",
+                name_text=text or "",
+                boost_q=boost_q,
+            )
+        ).order_by("-score", "-id")
+        secondary_field = "score"
     else:
         qs = qs.order_by("-is_featured_effective", "-created_at", "-id")
         secondary_field = "created_at"
@@ -290,7 +353,7 @@ def _fetch_business_entries(filters, *, search_query, mode, cursor, limit, text=
     if cursor is not None:
         qs = qs.filter(
             _rows_after(
-                "is_featured_effective",
+                None if relevance else "is_featured_effective",
                 secondary_field,
                 content_type=CONTENT_TYPE_BUSINESS,
                 cursor=cursor,
@@ -299,29 +362,49 @@ def _fetch_business_entries(filters, *, search_query, mode, cursor, limit, text=
 
     entries = []
     for obj in qs[:limit]:
-        secondary = obj.rank if mode == MODE_RELEVANCE else obj.created_at
+        secondary = obj.score if relevance else obj.created_at
         entries.append(
             SearchResult(
                 content_type=CONTENT_TYPE_BUSINESS,
                 obj=obj,
-                is_featured=obj.is_featured_effective,
+                is_featured=False if relevance else obj.is_featured_effective,
                 secondary=secondary,
             )
         )
     return entries
 
 
-def _fetch_product_entries(filters, *, search_query, mode, cursor, limit, text=None):
+def _fetch_product_entries(
+    filters, *, search_query, mode, cursor, limit, text=None, boost_category_ids=()
+):
     if limit <= 0:
         return []
     qs = build_product_queryset(filters)
-    if search_query is not None:
-        qs = qs.filter(
+    relevance = search_query is not None
+    if relevance:
+        boost_q = (
+            Q(category_id__in=boost_category_ids)
+            | Q(business__category_id__in=boost_category_ids)
+            if boost_category_ids
+            else None
+        )
+        qs = qs.annotate(
+            rank=_rank_expression(search_query),
+            trgm=_trigram(text or "", "name"),
+        ).filter(
             Q(search_vector=search_query)
             | _contains_every_token(text or "", ("name", "description"))
-        ).annotate(rank=_rank_expression(search_query))
-        qs = qs.order_by("-business__is_featured_effective", "-rank", "-id")
-        secondary_field = "rank"
+            | Q(trgm__gte=TRIGRAM_MATCH_THRESHOLD)
+        )
+        qs = qs.annotate(
+            score=_score_expression(
+                name_field="name",
+                featured_field="business__is_featured_effective",
+                name_text=text or "",
+                boost_q=boost_q,
+            )
+        ).order_by("-score", "-id")
+        secondary_field = "score"
     else:
         qs = qs.order_by("-business__is_featured_effective", "-created_at", "-id")
         secondary_field = "created_at"
@@ -329,7 +412,7 @@ def _fetch_product_entries(filters, *, search_query, mode, cursor, limit, text=N
     if cursor is not None:
         qs = qs.filter(
             _rows_after(
-                "business__is_featured_effective",
+                None if relevance else "business__is_featured_effective",
                 secondary_field,
                 content_type=CONTENT_TYPE_PRODUCT,
                 cursor=cursor,
@@ -339,12 +422,12 @@ def _fetch_product_entries(filters, *, search_query, mode, cursor, limit, text=N
     qs = qs.select_related("business")
     entries = []
     for obj in qs[:limit]:
-        secondary = obj.rank if mode == MODE_RELEVANCE else obj.created_at
+        secondary = obj.score if relevance else obj.created_at
         entries.append(
             SearchResult(
                 content_type=CONTENT_TYPE_PRODUCT,
                 obj=obj,
-                is_featured=obj.business.is_featured_effective,
+                is_featured=False if relevance else obj.business.is_featured_effective,
                 secondary=secondary,
             )
         )
@@ -357,6 +440,7 @@ def get_search_results(
     q: Optional[str] = None,
     cursor: Optional[str] = None,
     page_size: int = DEFAULT_PAGE_SIZE,
+    boost_category_ids=(),
 ) -> dict:
     """
     The merged, paginated search result set.
@@ -385,6 +469,7 @@ def get_search_results(
         mode=mode,
         cursor=decoded_cursor,
         limit=page_size,
+        boost_category_ids=tuple(boost_category_ids),
     )
     product_entries = _fetch_product_entries(
         filters,
@@ -393,6 +478,7 @@ def get_search_results(
         mode=mode,
         cursor=decoded_cursor,
         limit=page_size,
+        boost_category_ids=tuple(boost_category_ids),
     )
 
     merged = business_entries + product_entries

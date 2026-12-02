@@ -93,7 +93,7 @@ class TestGetHomeFeedPagination(TestCase):
                     break
             assert collected == expected, f"page_size={page_size}"
 
-    def test_own_business_content_is_excluded_from_backfill(self):
+    def test_own_business_content_is_not_in_backfill_only_last(self):
         owner_business = make_business("My Business")
         owner = owner_business.user
         make_post(owner_business, at=ts(1))
@@ -102,7 +102,10 @@ class TestGetHomeFeedPagination(TestCase):
 
         result = get_home_feed(owner, cursor=None, page_size=10)
 
-        assert _keys(result["items"]) == [("post", visible.id)]
+        # Own content is never mixed into the other tiers; it only shows up
+        # LAST (tier "o") so the feed is never empty for a new business.
+        assert _keys(result["items"])[0] == ("post", visible.id)
+        assert result["items"][-1].tier == "o"
 
 
 class TestGetHomeFeedValidation(TestCase):

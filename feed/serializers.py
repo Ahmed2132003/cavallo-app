@@ -33,4 +33,6 @@ class FeedItemSerializer(serializers.Serializer):
         serializer_class = _ITEM_SERIALIZERS[instance.content_type]
         data = dict(serializer_class(instance.obj).data)
         data["content_type"] = instance.content_type
+        # Which ranking tier served it: f / i / s / c / b / r / o ("" if unknown).
+        data["feed_tier"] = getattr(instance, "tier", "")
         return data
