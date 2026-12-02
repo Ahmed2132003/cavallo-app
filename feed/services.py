@@ -398,6 +398,7 @@ def fetch_recency_tier(phase: str, ctx: _FeedContext, *, after, limit: int) -> l
         if exclude is not None:
             queryset = queryset.exclude(exclude)
         queryset = exclude_locked_businesses(queryset).select_related("business")
+        queryset = _with_post_images(model, queryset)
         if after is not None:
             queryset = queryset.filter(_following_rows_after(content_type, after))
         for obj in queryset.order_by("-created_at", "-id")[:limit]:

@@ -1,42 +1,35 @@
 ## IM3 - Post multi-image API + previews everywhere - STATUS: PARTIAL (2026-12-03)
 
 
-SUMMARY: `_preview_for` (social/serializers.py) now adds `images` for Post and Product and keeps `preview_text` and `preview_image_url`. Saved items (`SaveSerializer.get_preview`) and the chat shared-content payload (`build_shared_content_payload`) both call `_preview_for`, so both get the key with no edit of their own. Feed and search results go through `PostPublicSerializer` and `ProductSerializer`, which already return `images` (IM3A and IM2), so those serializers needed no change. I added the Post images prefetch to the feed following and backfill tiers, and to the Post search queryset. I added `product_images_prefetch()` to the Product search queryset (IM2 carry-over).
+SUMMARY: `fetch_recency_tier` now calls `_with_post_images(model, queryset)`. `_fetch_suggestions_tier` already goes through `fetch_backfill_tier`, which IM3B patched, so it needed nothing. `SaveListView.get_queryset` now uses a `GenericPrefetch` on `content_object` for Post and Product, with their image galleries prefetched. The saved Post and Product previews (`images` from IM3B) no longer cost one query per row.
 
 FILES:
-- social/serializers.py (EDIT)
 - feed/services.py (EDIT)
-- search/services.py (EDIT)
-- content/tests/test_preview_images.py (NEW)
+- social/views.py (EDIT)
+- content/tests/test_carryover_prefetch.py (NEW)
 
-INTERFACES:
-- `social.serializers._gallery_for(content_object) -> list[{"id": int, "url": str|None, "position": int}]`: live `images` of a Post or Product, ordered. URLs are request-less (relative), like `preview_image_url`.
-- `social.serializers._preview_for(content_object) -> dict`: old keys unchanged. New key `images` for Post and Product only. Reel has no `images` key.
-- `feed.services._with_post_images(model, queryset) -> queryset`: prefetches `post_images_prefetch()` when `model is Post`, otherwise returns the queryset unchanged.
+INTERFACES: No new names. `SaveListView.get_queryset()` keeps its signature. `feed.services._with_post_images(model, queryset)` (from IM3B) is now also used in `fetch_recency_tier`.
 
 DECISIONS:
-- Post and Product previews carry `images`. Reel does not, because it has no gallery. A Reel preview keeps exactly its two old keys.
-- Preview URLs in `images` are relative, like the sibling `preview_image_url`. `_preview_for` has no request. The feed's `FeedItemSerializer` also builds items without a request context.
-- `Post.get_moderation_preview()` and `Reel.get_moderation_preview()` in content/models.py are unchanged on purpose: that is the moderation queue contract. A moderator still sees only the cover.
-- The prefetch imports are local to the function, because the module import blocks of feed/services.py and search/services.py were not in the context.
-- Search edits are on the Post/Reel and Product queryset code only. The business search path has no images.
+- The saved-list prefetch uses `Model._base_manager` for Post and Product. `GenericForeignKey` itself loads targets through the base manager, so soft-deleted or unpublished saved targets still resolve and still get a preview, as before. A prefetch with `Post.objects` would have turned them into `null` previews.
+- Reel has no queryset in the `GenericPrefetch`. Django falls back to its default loading for a content type without a custom queryset, so Reel saves behave as before.
+- Imports are local to `get_queryset`, because the `social/views.py` import block was not in the context.
 
 DEVIATIONS:
-- chat/serializers.py, feed/serializers.py and search/serializers.py have no edits, as explained in SUMMARY.
-- Anchors and BEFORE text for feed/services.py and search/services.py come from your excerpts, not from the context file. I could not check them byte for byte against the file.
-- The tests are in a new file (`content/tests/test_preview_images.py`), because the existing social, feed, search and chat test files are not in the context. The Product preview test uses a stand-in object, not a real Product. The search queryset prefetch has no direct test: I cannot see the `filters` object that `_fetch_content_entries` and `_fetch_product_entries` need. The existing search tests in the FULL run cover that code path.
+- The ANCHOR and BEFORE text come from your excerpts, not from the context file. I could not check them byte for byte against the files.
+- The tests are in a new file (`content/tests/test_carryover_prefetch.py`), not in the existing feed and social test files, which are not in the context. The recency tier has no direct test: `fetch_recency_tier` needs a `_FeedContext`, which I cannot build from the excerpt. The existing feed tests in the FULL run exercise that path, and the backfill test covers the same helper.
 
-TESTS: NOT RUN. Nine tests were written: Post gallery preview, legacy Post without gallery, soft-deleted image skipped, Reel unchanged, Product preview shape, feed item serializer, search result serializer, feed prefetch with 0 extra queries, Reel queryset unchanged. Nothing was executed, not even py_compile for this patch.
+TESTS: NOT RUN. Three tests were written: the saved list costs the same number of queries for 1 and 3 saves, a soft-deleted saved Post still returns a preview, and backfill-tier Posts have a prefetched gallery (0 extra queries). Nothing was executed, not even py_compile for this patch.
 
 CARRY-OVER:
-- feed/services.py: the other feed tiers (the codes f/i/s/c/b/r/o in `feed_tier`) and the Discover code (P-062) that build Post querysets are outside the excerpt. Please send every place that uses `published_objects` or `_CONTENT_SOURCES` in that file, so I can add `_with_post_images(model, queryset)` there. Until then, those items cost one extra `images` query per Post, and the result is still correct.
-- Saved list: the view or queryset that feeds `SaveSerializer` (social/views.py, probably `SaveListView.get_queryset`) is not in the context. It could prefetch the images with `GenericPrefetch("content_object", [...])` (Django 5.2). Until then, each saved Post or Product costs one extra query. `content_object` already costs one query per row.
-- Chat: `build_shared_content_payload` still costs one query per shared message plus one for the images. The docstring documents this as a known limit. No change needed.
+- `feed/services.py`: `_fetch_tier` (the dispatcher after line ~430) and any other tier built outside the excerpts and outside `fetch_following_tier`, `fetch_backfill_tier` and `fetch_recency_tier`. If any of them builds its own Post queryset, it still costs one extra `images` query per Post. Results stay correct. To close it, send every use of `published_objects` or `_CONTENT_SOURCES` outside lines 195-262 and 380-430.
 - IM1 items still open: migration backfill tests, model and admin tests, `makemigrations --check`.
+- Still unverified from IM3B: `ProductImage` has `file`, `position`, `is_deleted` and the relation `images`. The saved list and chat Product previews depend on it.
 
 RISKS:
-- Top risk: `_gallery_for` assumes `ProductImage` rows have `file`, `position`, `id` and `is_deleted`, and that the Product relation is `images`. These were not in the context. IM1 and IM2 describe PostImage and ProductImage as mirrors, and PostImage does have them. If `ProductImage` differs, saved Product items and chat Product shares would raise instead of returning a preview. Check `products/models.py` first.
-- `hasattr(content_object, "images")` is how Post and Product are told apart from Reel. This breaks if Reel or another previewed model ever gets an `images` relation.
-- Unverified: `model is Post` in the feed/search code holds for the real `_CONTENT_SOURCES` and `model` argument. A different class object would silently skip the prefetch (still correct, only slower).
-- The test setup is unverified: the `business` fixture (`create_user`, `BusinessProfile.objects.create(user=...)`), `FeedEntry(content_type=, obj=)`, and `SearchResult(content_type=, obj=, is_featured=, secondary=)`. These come from the excerpts. A failure in the first run may be setup, not code.
-- The applier must keep CRLF line endings in `social/serializers.py`, `feed/services.py` and `search/services.py`.
+- `GenericPrefetch` needs Django 5.0 or newer. The project is on 5.2, so this should be fine.
+- Unverified: the `GenericPrefetch` field name `content_object` is the `GenericForeignKey` on `Save`. `SaveSerializer.get_preview` reads `obj.content_object`, so the name should match.
+- Unverified: `Product._base_manager` and `Post._base_manager` are plain managers (no `base_manager_name` in Meta), the same as what Django uses for `GenericForeignKey` loading.
+- Unverified test assumptions: route `/api/v1/saves/me/`, `Save` creation fields, the `business` fixture, and that the business is not treated as locked.
+- Test 1 counts `"images"` in the raw response bytes. That works only if the response is plain JSON with the preview inside each result.
+- The applier must keep CRLF line endings in `feed/services.py` and `social/views.py`.
