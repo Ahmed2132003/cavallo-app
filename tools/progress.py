@@ -63,7 +63,7 @@ def read_all(root):
     if not os.path.isdir(d):
         return res
     for fn in sorted(os.listdir(d)):
-        m = re.match(r"^(P\d{2}[A-Z]?)\.md$", fn)
+        m = re.match(r"^([A-Z]{1,3}\d{1,2}[A-Z]?)\.md$", fn)
         if not m:
             continue
         lines = open(os.path.join(d, fn), encoding="utf-8").read().replace("\r\n", "\n").rstrip("\n").split("\n")

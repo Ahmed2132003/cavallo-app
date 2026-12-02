@@ -544,7 +544,7 @@ def read_reports(root):
     if not os.path.isdir(d):
         return res
     for fn in sorted(os.listdir(d)):
-        m = re.match(r"^(P\d{2}[A-Z]?)\.md$", fn)
+        m = re.match(r"^([A-Z]{1,3}\d{1,2}[A-Z]?)\.md$", fn)
         if not m:
             continue
         with open(os.path.join(d, fn), encoding="utf-8", errors="replace") as fh:
