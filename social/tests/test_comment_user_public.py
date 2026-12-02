@@ -10,13 +10,14 @@ so no MinIO/S3 is needed.
 """
 
 import pytest
+from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.base import ContentFile
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from businesses.models import CustomerProfile
+from businesses.models import BusinessProfile, CustomerProfile
 from core.tests.sweep_factories import client_for, make_business, make_post, make_user
 from social.models import Comment
 
@@ -152,7 +153,7 @@ class TestCommentUserPublic:
         results = response.json()["results"]
         assert len(results) == 2
         for item in results:
-            assert item["user_public"] == {"display_name": "", "avatar": None}
+            assert item["user_public"] == {"display_name": "User", "avatar": None}
 
     def test_create_response_also_carries_user_public_with_avatar_url(self):
         post = _post()
@@ -200,3 +201,85 @@ class TestCommentUserPublic:
         assert response.status_code == 200
         assert len(response.json()["results"]) == 6
         assert len(six_commenters) == len(one_commenter)
+
+
+def _reload(user):
+    # A fresh instance, so no cached profile or field value reaches the request.
+    return get_user_model().objects.get(pk=user.pk)
+
+
+def _business_author(display_name=""):
+    user = make_business("Nile Textiles").user
+    updated = BusinessProfile.objects.filter(user=user).update(
+        business_name="Nile Textiles"
+    )
+    assert updated == 1
+    get_user_model().objects.filter(pk=user.pk).update(display_name=display_name)
+    return _reload(user)
+
+
+def _customer_author():
+    user = _commenter()
+    CustomerProfile.objects.create(user=user, display_name="Mona Ali")
+    return _reload(user)
+
+
+def _explicit_name_author():
+    # Has a business name too: the explicit display_name must win.
+    return _business_author(display_name="Mona")
+
+
+def _unnamed_author():
+    return _reload(_commenter())
+
+
+def _blank_names_author():
+    user = _commenter("   ")
+    CustomerProfile.objects.create(user=user, display_name="   ")
+    return _reload(user)
+
+
+@pytest.mark.parametrize(
+    "build_author, expected_name",
+    [
+        pytest.param(_business_author, "Nile Textiles", id="business"),
+        pytest.param(_customer_author, "Mona Ali", id="customer"),
+        pytest.param(_explicit_name_author, "Mona", id="explicit-display-name"),
+        pytest.param(_unnamed_author, "User", id="no-name"),
+        pytest.param(_blank_names_author, "User", id="blank-names"),
+    ],
+)
+class TestCommentAuthorName:
+    def test_create_response_has_author_name(self, build_author, expected_name):
+        post = _post()
+        author = build_author()
+
+        response = client_for(author).post(
+            reverse("comments:collection"),
+            {"content_type": "post", "object_id": post.pk, "text": "nice"},
+            format="json",
+        )
+
+        assert response.status_code == 201
+        assert response.json()["user_public"] == {
+            "display_name": expected_name,
+            "avatar": None,
+        }
+        text = response.content.decode()
+        assert author.email not in text
+        assert author.username not in text
+
+    def test_list_response_has_author_name(self, build_author, expected_name):
+        post = _post()
+        author = build_author()
+        _comment(author, post)
+
+        response = _list(client_for(), post)
+
+        assert _only_item(response)["user_public"] == {
+            "display_name": expected_name,
+            "avatar": None,
+        }
+        text = response.content.decode()
+        assert author.email not in text
+        assert author.username not in text
