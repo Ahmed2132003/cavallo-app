@@ -29,15 +29,15 @@ Architecture rules
 Merge strategy and its trade-off (MVP, documented on purpose —
 same trade-off feed/services.py already accepted for Post+Reel)
 -----------------------------------------------------------------
-BusinessProfile and Product live in different tables, so one ORM
-queryset cannot order them together. For each request we fetch at
-most `page_size` rows from EACH model (already in that model's own
+BusinessProfile, Product, Post and Reel live in different tables, so
+one ORM queryset cannot order them together. For each request we fetch
+at most `page_size` rows from EACH model (already in that model's own
 total order), merge them in Python and keep the first `page_size`.
-This is exact, not approximate: to get the top-k of the union of two
+This is exact, not approximate: to get the top-k of the union of
 already-sorted streams, no stream can contribute more than k items to
 that top-k — so fetching `page_size` from each is always enough,
 whether resuming from the top or from a cursor. The cost is up to
-2 x page_size rows read per request, matching feed's own accepted
+4 x page_size rows read per request, matching feed's own accepted
 Stage-1 trade-off (architecture Section 2).
 
 Ordering is a TOTAL order in both modes, so a cursor can never land in
@@ -45,6 +45,12 @@ an ambiguous spot:
 
     relevance mode (q given):  (is_featured, rank, content-type rank, id), all descending
     recency mode   (no q):     (is_featured, created_at, content-type rank, id), all descending
+
+Posts and Reels joined the result set after the original part shipped:
+they follow the exact same total order (featured reads the owning
+business's effective flag, same as Product), and cursor version 1 is
+unchanged — old cursors only ever reference business/product rows and
+simply resume inside the wider merged stream.
 
 No caching (deliberately, unlike Feed)
 ---------------------------------------
@@ -68,18 +74,22 @@ from typing import Any, Optional
 from django.contrib.postgres.search import (
     SearchQuery,
     SearchRank,
+    SearchVector,
     TrigramWordSimilarity,
 )
 from django.db.models import Case, F, FloatField, Q, QuerySet, Value, When
-from django.db.models.functions import Cast, Coalesce
+from django.db.models.functions import Cast, Coalesce, Greatest
 
 from businesses.models import BusinessProfile
+from content.models import Post, Reel
 from monetization.visibility import exclude_locked_businesses
 from products.models import Product
 
 from search.cursor import (
     CONTENT_TYPE_BUSINESS,
+    CONTENT_TYPE_POST,
     CONTENT_TYPE_PRODUCT,
+    CONTENT_TYPE_REEL,
     CONTENT_TYPE_RANK,
     MODE_RECENCY,
     MODE_RELEVANCE,
@@ -173,10 +183,10 @@ def _boost(condition: Q, amount: float) -> Case:
     )
 
 
-def _score_expression(*, name_field, featured_field, name_text, boost_q):
+def _score_expression(*, name_field, featured_field, name_text, boost_q, trgm=None):
     score = (
         F("rank")
-        + F("trgm") * Value(TRIGRAM_WEIGHT)
+        + (trgm if trgm is not None else F("trgm")) * Value(TRIGRAM_WEIGHT)
         + _boost(_contains_every_token(name_text, (name_field,)), NAME_MATCH_BOOST)
         + _boost(Q(**{f"{name_field}__iexact": name_text}), NAME_EXACT_BOOST)
         + _boost(Q(**{f"{name_field}__istartswith": name_text}), NAME_PREFIX_BOOST)
@@ -206,10 +216,11 @@ class SearchFilters:
 
 @dataclass(frozen=True)
 class SearchResult:
-    """One merged result: a BusinessProfile or a Product, tagged with
-    its result_type and the two values the total order sorts on."""
+    """One merged result: a BusinessProfile, Product, Post or Reel,
+    tagged with its result_type and the two values the total order
+    sorts on."""
 
-    content_type: str  # "business" | "product"
+    content_type: str  # "business" | "product" | "post" | "reel"
     obj: Any
     is_featured: bool
     secondary: Any  # float (relevance mode) or datetime (recency mode)
@@ -316,6 +327,123 @@ def build_product_queryset(filters: SearchFilters) -> QuerySet:
     if filters.featured_only:
         qs = qs.filter(business__is_featured_effective=True)
     return qs
+
+
+def build_content_queryset(model, filters: SearchFilters) -> QuerySet:
+    """Published Post/Reel rows matching every present filter that
+    applies to content. Like the feed, content is read ONLY through
+    `published_objects` (P-043), and every business-side filter joins
+    through `business__...` because Post/Reel carry no category,
+    country, city, business_type or rating of their own. `min_price`/
+    `max_price` do not apply to content (same as they do not apply to
+    businesses)."""
+    qs = exclude_locked_businesses(model.published_objects.all())
+    if filters.category_id is not None:
+        qs = qs.filter(business__category_id=filters.category_id)
+    if filters.country:
+        qs = qs.filter(business__country=filters.country)
+    if filters.city:
+        qs = qs.filter(business__city=filters.city)
+    if filters.business_type:
+        qs = qs.filter(business__business_type=filters.business_type)
+    if filters.min_rating is not None:
+        qs = qs.filter(business__average_rating__gte=filters.min_rating)
+    if filters.featured_only:
+        qs = qs.filter(business__is_featured_effective=True)
+    return qs
+
+
+def _fetch_content_entries(
+    model,
+    content_type,
+    filters,
+    *,
+    search_query,
+    mode,
+    cursor,
+    limit,
+    text=None,
+    boost_category_ids=(),
+):
+    """Post or Reel search entries. Unlike BusinessProfile/Product,
+    content has no stored `search_vector` column, so relevance uses an
+    on-the-fly SearchVector over the caption (computed per request —
+    the documented MVP trade-off of this change; a stored vector with
+    a GIN index, like P-063's, is the natural later optimisation once
+    content-search volume justifies it). Typo tolerance covers both
+    the caption and the business name, so "leathr" also finds the
+    posts of a "Leather ..." business."""
+    if limit <= 0:
+        return []
+    qs = build_content_queryset(model, filters)
+    relevance = search_query is not None
+    if relevance:
+        boost_q = (
+            Q(business__category_id__in=boost_category_ids)
+            if boost_category_ids
+            else None
+        )
+        qs = qs.annotate(
+            caption_vector=SearchVector("caption"),
+            rank=Coalesce(
+                Cast(
+                    SearchRank(SearchVector("caption"), search_query),
+                    FloatField(),
+                ),
+                Value(0.0),
+                output_field=FloatField(),
+            ),
+            trgm=_trigram(text or "", "caption"),
+            trgm_name=_trigram(text or "", "business__business_name"),
+        ).filter(
+            Q(caption_vector=search_query)
+            | _contains_every_token(
+                text or "", ("caption", "business__business_name")
+            )
+            | Q(trgm__gte=TRIGRAM_MATCH_THRESHOLD)
+            | Q(trgm_name__gte=TRIGRAM_MATCH_THRESHOLD)
+        )
+        qs = qs.annotate(
+            score=_score_expression(
+                # For content the "name" being matched is the caption:
+                # exact/prefix/all-token boosts measure the caption
+                # itself, while the business name still counts through
+                # trgm_name below (and through the fallback filter).
+                name_field="caption",
+                featured_field="business__is_featured_effective",
+                name_text=text or "",
+                boost_q=boost_q,
+                trgm=Greatest(F("trgm"), F("trgm_name")),
+            )
+        ).order_by("-score", "-id")
+        secondary_field = "score"
+    else:
+        qs = qs.order_by("-business__is_featured_effective", "-created_at", "-id")
+        secondary_field = "created_at"
+
+    if cursor is not None:
+        qs = qs.filter(
+            _rows_after(
+                None if relevance else "business__is_featured_effective",
+                secondary_field,
+                content_type=content_type,
+                cursor=cursor,
+            )
+        )
+
+    qs = qs.select_related("business")
+    entries = []
+    for obj in qs[:limit]:
+        secondary = obj.score if relevance else obj.created_at
+        entries.append(
+            SearchResult(
+                content_type=content_type,
+                obj=obj,
+                is_featured=False if relevance else obj.business.is_featured_effective,
+                secondary=secondary,
+            )
+        )
+    return entries
 
 
 def _fetch_business_entries(
@@ -481,7 +609,30 @@ def get_search_results(
         boost_category_ids=tuple(boost_category_ids),
     )
 
-    merged = business_entries + product_entries
+    post_entries = _fetch_content_entries(
+        Post,
+        CONTENT_TYPE_POST,
+        filters,
+        search_query=search_query,
+        text=normalized_q,
+        mode=mode,
+        cursor=decoded_cursor,
+        limit=page_size,
+        boost_category_ids=tuple(boost_category_ids),
+    )
+    reel_entries = _fetch_content_entries(
+        Reel,
+        CONTENT_TYPE_REEL,
+        filters,
+        search_query=search_query,
+        text=normalized_q,
+        mode=mode,
+        cursor=decoded_cursor,
+        limit=page_size,
+        boost_category_ids=tuple(boost_category_ids),
+    )
+
+    merged = business_entries + product_entries + post_entries + reel_entries
     merged.sort(key=_sort_key, reverse=True)
     items = merged[:page_size]
 

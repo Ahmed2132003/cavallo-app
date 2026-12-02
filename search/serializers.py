@@ -8,7 +8,10 @@ existing BusinessProfileSerializer (businesses/serializers.py, P-026)
 and ProductSerializer (products/serializers.py, P-032) rather than
 duplicated here — per this part's own Files Expected note to "reuse
 existing public serializers ... where possible rather than
-duplicating field definitions".
+duplicating field definitions". Post/Reel results (added after the
+original part shipped) reuse the same PostPublicSerializer/
+ReelPublicSerializer the feed already serves (P-043/P-059), so a
+search hit carries the exact fields a feed card does.
 
 This module adds only the `result_type` discriminator this part's own
 Scope section calls for ("a unified list with a result_type field is
@@ -24,26 +27,36 @@ both endpoints in the same screen.
 from rest_framework import serializers
 
 from businesses.serializers import BusinessProfileSerializer
+from content.serializers import PostPublicSerializer, ReelPublicSerializer
 from products.serializers import ProductSerializer
-from search.cursor import CONTENT_TYPE_BUSINESS, CONTENT_TYPE_PRODUCT
+from search.cursor import (
+    CONTENT_TYPE_BUSINESS,
+    CONTENT_TYPE_POST,
+    CONTENT_TYPE_PRODUCT,
+    CONTENT_TYPE_REEL,
+)
 from search.services import SearchResult
 
 _ITEM_SERIALIZERS = {
     CONTENT_TYPE_BUSINESS: BusinessProfileSerializer,
     CONTENT_TYPE_PRODUCT: ProductSerializer,
+    CONTENT_TYPE_POST: PostPublicSerializer,
+    CONTENT_TYPE_REEL: ReelPublicSerializer,
 }
 
 
 class SearchResultSerializer(serializers.Serializer):
     """
     Serializes a single search.services.SearchResult as
-    {"result_type": "business"|"product", **<BusinessProfileSerializer
-    or ProductSerializer fields>}. Read-only: search has no writable
-    representation.
+    {"result_type": "business"|"product"|"post"|"reel",
+    **<that type's public serializer fields>}. Read-only: search has
+    no writable representation. The item serializers get this
+    serializer's context so request-dependent fields (is_liked /
+    is_saved on Post/Reel) resolve for an authenticated caller.
     """
 
     def to_representation(self, instance: SearchResult):
         serializer_class = _ITEM_SERIALIZERS[instance.content_type]
-        data = dict(serializer_class(instance.obj).data)
+        data = dict(serializer_class(instance.obj, context=self.context).data)
         data["result_type"] = instance.content_type
         return data
