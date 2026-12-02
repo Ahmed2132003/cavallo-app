@@ -34,6 +34,7 @@ from rest_framework.generics import GenericAPIView
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from feed.interest import top_category_ids_for_user
 from search.serializers import SearchResultSerializer
 from search.services import SearchFilters, get_search_results
 
@@ -125,7 +126,12 @@ class SearchView(GenericAPIView):
 
         try:
             result = get_search_results(
-                filters, q=q, cursor=cursor, page_size=page_size
+                filters,
+                q=q,
+                cursor=cursor,
+                page_size=page_size,
+                # Only used when q is given; anonymous users get ().
+                boost_category_ids=top_category_ids_for_user(request.user) if q else (),
             )
         except ValueError as exc:
             # Covers both InvalidCursorError (bad `cursor`) and an

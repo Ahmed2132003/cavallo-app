@@ -59,7 +59,23 @@ MAX_CURSOR_LENGTH = 512
 
 PHASE_FOLLOWING = "f"
 PHASE_BACKFILL = "b"
-PHASES = (PHASE_FOLLOWING, PHASE_BACKFILL)
+# Feed ranking tiers, in serving order. Every tier except "b" is ordered by
+# (created_at, rank, id) like the following tier; only "b" carries is_featured.
+PHASE_INTERESTED = "i"
+PHASE_SIMILAR = "s"
+PHASE_NEARBY = "c"
+PHASE_OLDER_FOLLOWING = "r"
+PHASE_OWN = "o"
+TIER_ORDER = (
+    PHASE_FOLLOWING,
+    PHASE_INTERESTED,
+    PHASE_SIMILAR,
+    PHASE_NEARBY,
+    PHASE_BACKFILL,
+    PHASE_OLDER_FOLLOWING,
+    PHASE_OWN,
+)
+PHASES = TIER_ORDER
 
 CONTENT_TYPE_POST = "post"
 CONTENT_TYPE_REEL = "reel"
@@ -142,7 +158,7 @@ def decode_cursor(token: str) -> FeedCursor:
     phase = payload.get("p")
     if not isinstance(phase, str) or phase not in PHASES:
         raise InvalidCursorError("Invalid feed cursor.")
-    expected_keys = _FOLLOWING_KEYS if phase == PHASE_FOLLOWING else _BACKFILL_KEYS
+    expected_keys = _BACKFILL_KEYS if phase == PHASE_BACKFILL else _FOLLOWING_KEYS
     if set(payload) != expected_keys:
         raise InvalidCursorError("Invalid feed cursor.")
 

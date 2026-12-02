@@ -1,6 +1,11 @@
 """
 Part P-059 — Home Feed query service.
 
+NOTE (feed ranking update): get_home_feed() now serves 7 tiers (follows,
+interested, similar, nearby, suggestions, older follows, own). The text
+below describes the original 2-tier design; see get_home_feed()'s own
+docstring for the current order. Cursor phases are in feed/cursor.py.
+
 Architecture rules
 ------------------
 - Post and Reel are read ONLY through `published_objects` (P-043), never
@@ -52,12 +57,16 @@ feed (both tiers were exhausted), and gets next_cursor=None.
 """
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, Iterable, Optional
 
+from django.conf import settings
 from django.db.models import Q
+from django.utils import timezone
 
 from businesses.models import BusinessProfile
 from content.models import Post, Reel
+from feed.interest import InterestProfile, build_interest_profile
 from monetization.visibility import exclude_locked_businesses
 from social.models import Follow
 from feed.cursor import (
@@ -66,6 +75,12 @@ from feed.cursor import (
     CONTENT_TYPE_REEL,
     PHASE_BACKFILL,
     PHASE_FOLLOWING,
+    PHASE_INTERESTED,
+    PHASE_NEARBY,
+    PHASE_OLDER_FOLLOWING,
+    PHASE_OWN,
+    PHASE_SIMILAR,
+    TIER_ORDER,
     FeedCursor,
     decode_cursor,
     encode_cursor,
@@ -88,6 +103,7 @@ class FeedEntry:
     content_type: str
     obj: Any
     is_featured: bool = False
+    tier: str = ""
 
     @property
     def id(self) -> int:
@@ -104,7 +120,7 @@ class FeedEntry:
             created_at=self.created_at,
             content_type=self.content_type,
             object_id=self.id,
-            is_featured=self.is_featured if phase != PHASE_FOLLOWING else None,
+            is_featured=self.is_featured if phase == PHASE_BACKFILL else None,
         )
 
 
@@ -204,6 +220,7 @@ def fetch_backfill_tier(
     *,
     after: Optional[FeedCursor],
     limit: int,
+    extra_exclude: Optional[Q] = None,
 ) -> list:
     """
     Published Posts + Reels NOT from `excluded_business_ids`, ordered
@@ -221,6 +238,8 @@ def fetch_backfill_tier(
     entries = []
     for content_type, model in _CONTENT_SOURCES:
         queryset = model.published_objects.exclude(business_id__in=excluded_ids)
+        if extra_exclude is not None:
+            queryset = queryset.exclude(extra_exclude)
         queryset = exclude_locked_businesses(queryset)
         if after is not None:
             queryset = queryset.filter(_backfill_rows_after(content_type, after))
@@ -240,56 +259,224 @@ def fetch_backfill_tier(
     return entries[:limit]
 
 
-def get_home_feed(user, cursor: Optional[str], page_size: int = 20) -> dict:
-    """
-    The Home Feed: followed-businesses content first, backfilled with
-    Featured-first general content when the followed tier does not fill
-    the page. Returns {"items": [FeedEntry, ...], "next_cursor": str|None}.
+FOLLOWING_FRESH_DAYS_DEFAULT = 7
 
-    Raises InvalidCursorError (a ValueError) if `cursor` is malformed,
-    and ValueError if `page_size` is out of range — both are caller
-    input errors for the view to turn into a 400.
-    """
-    if not isinstance(page_size, int) or page_size <= 0 or page_size > MAX_PAGE_SIZE:
-        raise ValueError(f"page_size must be between 1 and {MAX_PAGE_SIZE}")
 
-    decoded_cursor = decode_cursor(cursor) if cursor else None
+def _fresh_cutoff():
+    """Followed content newer than this is "new" (tier f); older followed
+    content is only served at the very end (tier r). None (setting
+    FEED_FOLLOWING_FRESH_DAYS = None) means every followed item is "new"."""
+    days = getattr(settings, "FEED_FOLLOWING_FRESH_DAYS", FOLLOWING_FRESH_DAYS_DEFAULT)
+    if days is None:
+        return None
+    return timezone.now() - timedelta(days=days)
 
-    followed_business_ids = list(
+
+@dataclass(frozen=True)
+class _FeedContext:
+    followed_ids: frozenset
+    own_business_id: Optional[int]
+    profile: InterestProfile
+    cutoff: Any
+
+    @property
+    def seen_ids(self) -> set:
+        """Businesses already covered by tiers f / i / own."""
+        ids = set(self.followed_ids) | set(self.profile.interested_business_ids)
+        if self.own_business_id is not None:
+            ids.add(self.own_business_id)
+        return ids
+
+    def similar_q(self) -> Optional[Q]:
+        if not self.profile.top_category_ids:
+            return None
+        return Q(business__category_id__in=self.profile.top_category_ids)
+
+    def nearby_q(self) -> Optional[Q]:
+        if not self.profile.city:
+            return None
+        query = Q(business__city__iexact=self.profile.city)
+        if self.profile.country:
+            query &= Q(business__country__iexact=self.profile.country)
+        return query
+
+
+def _build_context(user) -> _FeedContext:
+    followed_ids = frozenset(
         Follow.objects.filter(follower=user).values_list("business_id", flat=True)
     )
     own_business_id = (
         BusinessProfile.objects.filter(user=user).values_list("id", flat=True).first()
     )
-    excluded_business_ids = set(followed_business_ids)
-    if own_business_id is not None:
-        excluded_business_ids.add(own_business_id)
+    profile = build_interest_profile(
+        user, followed_business_ids=followed_ids, own_business_id=own_business_id
+    )
+    return _FeedContext(
+        followed_ids=followed_ids,
+        own_business_id=own_business_id,
+        profile=profile,
+        cutoff=_fresh_cutoff(),
+    )
 
-    following_items = []
-    backfill_items = []
 
-    if decoded_cursor is None or decoded_cursor.phase == PHASE_FOLLOWING:
-        following_items = fetch_following_tier(
-            followed_business_ids, after=decoded_cursor, limit=page_size
+def _recency_tier_filters(phase: str, ctx: _FeedContext):
+    """(include Q, exclude Q) for a recency-ordered tier, or None when the
+    tier has nothing to offer this user (it is then skipped).
+
+    The tiers never overlap: f/r = followed, i = interested (not followed),
+    s = top categories, c = same city, b = everyone else, o = own content.
+    """
+    seen = ctx.seen_ids
+    exclude_seen = Q(business_id__in=seen) if seen else None
+
+    if phase == PHASE_FOLLOWING:
+        if not ctx.followed_ids:
+            return None
+        include = Q(business_id__in=ctx.followed_ids)
+        if ctx.cutoff is not None:
+            include &= Q(created_at__gte=ctx.cutoff)
+        return include, None
+    if phase == PHASE_OLDER_FOLLOWING:
+        if not ctx.followed_ids or ctx.cutoff is None:
+            return None
+        return Q(business_id__in=ctx.followed_ids, created_at__lt=ctx.cutoff), None
+    if phase == PHASE_INTERESTED:
+        if not ctx.profile.interested_business_ids:
+            return None
+        return Q(business_id__in=ctx.profile.interested_business_ids), None
+    if phase == PHASE_SIMILAR:
+        include = ctx.similar_q()
+        if include is None:
+            return None
+        return include, exclude_seen
+    if phase == PHASE_NEARBY:
+        include = ctx.nearby_q()
+        if include is None:
+            return None
+        exclude = exclude_seen
+        similar = ctx.similar_q()
+        if similar is not None:
+            exclude = similar if exclude is None else exclude | similar
+        return include, exclude
+    if phase == PHASE_OWN:
+        if ctx.own_business_id is None:
+            return None
+        return Q(business_id=ctx.own_business_id), None
+    raise ValueError(f"Not a recency tier: {phase!r}")
+
+
+def fetch_recency_tier(phase: str, ctx: _FeedContext, *, after, limit: int) -> list:
+    """Posts + Reels of one recency-ordered tier, newest first, strictly
+    after `after` (a cursor of the SAME phase) or from the top."""
+    if limit <= 0:
+        return []
+    filters = _recency_tier_filters(phase, ctx)
+    if filters is None:
+        return []
+    include, exclude = filters
+
+    entries = []
+    for content_type, model in _CONTENT_SOURCES:
+        queryset = model.published_objects.filter(include)
+        if exclude is not None:
+            queryset = queryset.exclude(exclude)
+        queryset = exclude_locked_businesses(queryset).select_related("business")
+        if after is not None:
+            queryset = queryset.filter(_following_rows_after(content_type, after))
+        for obj in queryset.order_by("-created_at", "-id")[:limit]:
+            entries.append(FeedEntry(content_type=content_type, obj=obj, tier=phase))
+    entries.sort(key=following_sort_key, reverse=True)
+    return entries[:limit]
+
+
+def _fetch_suggestions_tier(ctx: _FeedContext, *, after, limit: int) -> list:
+    """Tier b: everything not covered by an earlier tier. Featured accounts
+    first (existing P-059 order), then newest."""
+    extra = None
+    for part in (ctx.similar_q(), ctx.nearby_q()):
+        if part is not None:
+            extra = part if extra is None else extra | part
+    entries = fetch_backfill_tier(
+        ctx.seen_ids, after=after, limit=limit, extra_exclude=extra
+    )
+    return [
+        FeedEntry(
+            content_type=e.content_type,
+            obj=e.obj,
+            is_featured=e.is_featured,
+            tier=PHASE_BACKFILL,
         )
-        remaining = page_size - len(following_items)
-        if remaining > 0:
-            backfill_items = fetch_backfill_tier(
-                excluded_business_ids, after=None, limit=remaining
-            )
+        for e in entries
+    ]
+
+
+def _fetch_tier(phase: str, ctx: _FeedContext, *, after, limit: int) -> list:
+    if phase == PHASE_BACKFILL:
+        return _fetch_suggestions_tier(ctx, after=after, limit=limit)
+    return fetch_recency_tier(phase, ctx, after=after, limit=limit)
+
+
+def _collect_from(start_phase: str, start_after, ctx: _FeedContext, limit: int) -> list:
+    """Walk the tiers in order from `start_phase` (resuming `start_after`
+    inside it) until `limit` entries are collected or tiers run out."""
+    items = []
+    after = start_after
+    for phase in TIER_ORDER[TIER_ORDER.index(start_phase):]:
+        remaining = limit - len(items)
+        if remaining <= 0:
+            break
+        tier_after = after if after is not None and after.phase == phase else None
+        items.extend(_fetch_tier(phase, ctx, after=tier_after, limit=remaining))
+        after = None
+    return items
+
+
+def get_home_feed(user, cursor: Optional[str], page_size: int = 20) -> dict:
+    """
+    The Home Feed. Order (each tier is newest-first inside, tiers never
+    overlap):
+
+      f  new content from accounts he follows (last FEED_FOLLOWING_FRESH_DAYS)
+      i  accounts he showed interest in (likes, saves, shares, comments,
+         views, product chats), not followed
+      s  accounts in his top categories (similar to what he likes)
+      c  accounts in his own city/country
+      b  everyone else (Featured first, then newest)
+      r  older content of accounts he follows
+      o  his own business content
+
+    Never dry (setting FEED_WRAP_AROUND, default True): if a user who
+    already scrolled through everything asks for more, the feed wraps around to the top and keeps serving (items already
+    on the same page are not repeated).
+
+    Returns {"items": [FeedEntry, ...], "next_cursor": str|None}. Raises
+    InvalidCursorError / ValueError for caller input errors (-> 400).
+    """
+    if not isinstance(page_size, int) or page_size <= 0 or page_size > MAX_PAGE_SIZE:
+        raise ValueError(f"page_size must be between 1 and {MAX_PAGE_SIZE}")
+
+    decoded_cursor = decode_cursor(cursor) if cursor else None
+    ctx = _build_context(user)
+
+    if decoded_cursor is None:
+        items = _collect_from(TIER_ORDER[0], None, ctx, page_size)
     else:
-        backfill_items = fetch_backfill_tier(
-            excluded_business_ids, after=decoded_cursor, limit=page_size
-        )
-
-    items = following_items + backfill_items
+        items = _collect_from(decoded_cursor.phase, decoded_cursor, ctx, page_size)
+        if len(items) < page_size and getattr(settings, "FEED_WRAP_AROUND", True):
+            # Everything was seen: wrap around instead of running dry.
+            seen_keys = {(e.content_type, e.id) for e in items}
+            for entry in _collect_from(TIER_ORDER[0], None, ctx, page_size):
+                if len(items) >= page_size:
+                    break
+                key = (entry.content_type, entry.id)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    items.append(entry)
 
     next_cursor = None
     if len(items) >= page_size:
-        if backfill_items:
-            next_cursor = encode_cursor(backfill_items[-1].to_cursor(PHASE_BACKFILL))
-        elif following_items:
-            next_cursor = encode_cursor(following_items[-1].to_cursor(PHASE_FOLLOWING))
+        last = items[-1]
+        next_cursor = encode_cursor(last.to_cursor(last.tier))
 
     return {"items": items, "next_cursor": next_cursor}
 
