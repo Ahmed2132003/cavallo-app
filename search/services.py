@@ -297,7 +297,8 @@ def build_business_queryset(filters: SearchFilters) -> QuerySet:
     if filters.category_id is not None:
         qs = qs.filter(category_id=filters.category_id)
     if filters.country:
-        qs = qs.filter(country=filters.country)        
+        country_code = _country_code_or_none(filters.country)
+        qs = qs.filter(country=country_code) if country_code else qs.none()
     if filters.city:
         qs = qs.filter(city=filters.city)
     if filters.business_type:
@@ -309,6 +310,19 @@ def build_business_queryset(filters: SearchFilters) -> QuerySet:
     return qs
 
 
+def _country_code_or_none(raw):
+    """Part CT1. ISO2 code for a `country` filter value, or None.
+
+    Strict on purpose: only a registered ISO2 code (any case, trimmed) is a
+    valid filter. Free-text names never match, and callers turn None into
+    `qs.none()` so an invalid value cannot match unrelated rows. Imported
+    lazily so this module's import block stays untouched.
+    """
+    from core.countries import normalize_iso2
+
+    return normalize_iso2(raw)
+
+
 def build_product_queryset(filters: SearchFilters) -> QuerySet:
     """Product rows matching every present filter that applies to
     products. `country`/`city` join through `business__...` since
@@ -317,7 +331,8 @@ def build_product_queryset(filters: SearchFilters) -> QuerySet:
     if filters.category_id is not None:
         qs = qs.filter(category_id=filters.category_id)
     if filters.country:
-        qs = qs.filter(business__country=filters.country)
+        country_code = _country_code_or_none(filters.country)
+        qs = qs.filter(business__country=country_code) if country_code else qs.none()
     if filters.city:
         qs = qs.filter(business__city=filters.city)
     if filters.min_price is not None:
@@ -341,7 +356,8 @@ def build_content_queryset(model, filters: SearchFilters) -> QuerySet:
     if filters.category_id is not None:
         qs = qs.filter(business__category_id=filters.category_id)
     if filters.country:
-        qs = qs.filter(business__country=filters.country)
+        country_code = _country_code_or_none(filters.country)
+        qs = qs.filter(business__country=country_code) if country_code else qs.none()
     if filters.city:
         qs = qs.filter(business__city=filters.city)
     if filters.business_type:

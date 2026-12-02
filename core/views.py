@@ -13,6 +13,10 @@ import uuid
 from django.core.cache import cache
 from django.db import connection
 from django.http import JsonResponse
+from django.views.decorators.http import require_GET
+
+from core.cache import cache_get_or_set
+from core.countries import countries_as_dicts
 
 logger = logging.getLogger(__name__)
 
@@ -77,3 +81,34 @@ def _check_redis():
     except Exception:
         logger.exception("Health check: redis connectivity failed.")
         return False
+
+
+# Part CT1. Key follows core/cache.py's "{domain}:{identifier}:{qualifier}"
+# convention; bump the "v1" qualifier if the payload shape ever changes.
+# Section 16 has no row for static reference data; the Categories TTL (~1 hour)
+# is the closest match, and the data only changes with a deploy.
+_COUNTRIES_CACHE_KEY = "countries:list:v1"
+_COUNTRIES_CACHE_TTL_SECONDS = 3600
+
+
+@require_GET
+def countries_list(request):
+    """
+    Part CT1. Public, unauthenticated GET /api/v1/countries/.
+
+    Returns the 22 Arab League countries as a plain JSON list of
+    {iso2, name_en, name_ar, dial_code}. Plain Django view (like health_check),
+    so no DRF authentication/permission classes apply; @require_GET makes every
+    other method return 405. The list is cached via core.cache; if the cache
+    backend is down the response is simply built uncached.
+    """
+    try:
+        data = cache_get_or_set(
+            _COUNTRIES_CACHE_KEY,
+            countries_as_dicts,
+            _COUNTRIES_CACHE_TTL_SECONDS,
+        )
+    except Exception:
+        logger.exception("Countries list: cache unavailable, serving uncached.")
+        data = countries_as_dicts()
+    return JsonResponse(data, safe=False, json_dumps_params={"ensure_ascii": False})
