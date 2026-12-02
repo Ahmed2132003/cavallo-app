@@ -416,18 +416,41 @@ def _fetch_tier(phase: str, ctx: _FeedContext, *, after, limit: int) -> list:
     return fetch_recency_tier(phase, ctx, after=after, limit=limit)
 
 
-def _collect_from(start_phase: str, start_after, ctx: _FeedContext, limit: int) -> list:
-    """Walk the tiers in order from `start_phase` (resuming `start_after`
+def _collect_from(
+    start_phase: str,
+    start_after,
+    ctx: _FeedContext,
+    limit: int,
+    tier_order=TIER_ORDER,
+) -> list:
+    """Walk `tier_order` from `start_phase` (resuming `start_after`
     inside it) until `limit` entries are collected or tiers run out."""
     items = []
     after = start_after
-    for phase in TIER_ORDER[TIER_ORDER.index(start_phase):]:
+    for phase in tier_order[tier_order.index(start_phase):]:
         remaining = limit - len(items)
         if remaining <= 0:
             break
         tier_after = after if after is not None and after.phase == phase else None
         items.extend(_fetch_tier(phase, ctx, after=tier_after, limit=remaining))
         after = None
+    return items
+
+
+def _fill_wrapped(ctx: _FeedContext, tier_order, items: list, limit: int) -> list:
+    """Never-dry fill: the caller already walked every tier and still
+    has fewer than `limit` items, so top the page up from the very top
+    of the tier order. Items already on THIS page are not repeated
+    (items from earlier pages can come round again — that is the point
+    of wrap-around)."""
+    seen_keys = {(e.content_type, e.id) for e in items}
+    for entry in _collect_from(tier_order[0], None, ctx, limit, tier_order):
+        if len(items) >= limit:
+            break
+        key = (entry.content_type, entry.id)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            items.append(entry)
     return items
 
 
@@ -464,14 +487,7 @@ def get_home_feed(user, cursor: Optional[str], page_size: int = 20) -> dict:
         items = _collect_from(decoded_cursor.phase, decoded_cursor, ctx, page_size)
         if len(items) < page_size and getattr(settings, "FEED_WRAP_AROUND", True):
             # Everything was seen: wrap around instead of running dry.
-            seen_keys = {(e.content_type, e.id) for e in items}
-            for entry in _collect_from(TIER_ORDER[0], None, ctx, page_size):
-                if len(items) >= page_size:
-                    break
-                key = (entry.content_type, entry.id)
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    items.append(entry)
+            items = _fill_wrapped(ctx, TIER_ORDER, items, page_size)
 
     next_cursor = None
     if len(items) >= page_size:
@@ -481,50 +497,71 @@ def get_home_feed(user, cursor: Optional[str], page_size: int = 20) -> dict:
     return {"items": items, "next_cursor": next_cursor}
 
 
+# Discover serves the ranking tiers that make sense for "browse
+# broadly, find something new": no followed (f/r) or own (o) content —
+# it already has a home in the Home Feed — but otherwise the same
+# ranked order as Home: interested, then top categories, then nearby,
+# then everyone else (Featured first). Old Discover cursors (phase
+# "b", the only phase pre-ranking Discover ever issued) stay valid and
+# simply resume inside the suggestions tier.
+DISCOVER_TIER_ORDER = (
+    PHASE_INTERESTED,
+    PHASE_SIMILAR,
+    PHASE_NEARBY,
+    PHASE_BACKFILL,
+)
+
+
 def get_discover_feed(user, cursor: Optional[str], page_size: int = 20) -> dict:
     """
-    Part P-062 — Discover feed: backfill-tier-only, no following tier.
+    Part P-062 — Discover feed, brought in line with the Home Feed's
+    ranking.
 
-    Reuses `fetch_backfill_tier()` directly — that function's own
-    docstring says it was kept independent of `get_home_feed()`
-    specifically so this part could do exactly that; no new ordering
-    logic is written here. Excludes the same business_ids
-    `get_home_feed()` excludes (followed businesses + the user's own
-    business, if any): Discover's whole point is surfacing businesses
-    the user does NOT already follow — content from followed businesses
-    already has a home in the Home Feed's following tier, and showing
-    it again here would defeat the "browse broadly, find something new"
-    purpose the presentation deck gives this screen.
+    Serves DISCOVER_TIER_ORDER (i -> s -> c -> b), reusing the exact
+    tier machinery of get_home_feed() (_build_context / _collect_from),
+    so the tiers never overlap and each one is newest-first inside.
+    Followed businesses and the caller's own business never appear:
+    none of the four discover tiers covers them (tier f/r/o are not
+    served here, and tiers s/c/b exclude every business an earlier
+    signal already claimed).
 
-    A cursor this function issues is always phase == PHASE_BACKFILL
-    (there is no following tier here to ever produce a PHASE_FOLLOWING
-    cursor). A cursor of the other phase, or a malformed one, raises
-    the same ValueError get_home_feed() raises for its own bad cursors
-    — the view is the one place that turns it into a 400.
+    Never dry: like the Home Feed, a resume that reaches the end wraps
+    around to the top (setting FEED_WRAP_AROUND, default True), so
+    next_cursor only ever comes back None while the whole discoverable
+    catalogue is smaller than one page.
+
+    A cursor this function issues carries the tier of the last item it
+    served (one of i/s/c/b). A pre-ranking Discover cursor (always
+    phase "b") is still accepted and resumes in the suggestions tier;
+    any other phase (f/r/o — Home-Feed-only tiers), or a malformed
+    cursor, raises the same ValueError get_home_feed() raises for its
+    own bad cursors — the view is the one place that turns it into a
+    400.
     """
     if not isinstance(page_size, int) or page_size <= 0 or page_size > MAX_PAGE_SIZE:
         raise ValueError(f"page_size must be between 1 and {MAX_PAGE_SIZE}")
 
     decoded_cursor = decode_cursor(cursor) if cursor else None
-    if decoded_cursor is not None and decoded_cursor.phase != PHASE_BACKFILL:
-        raise ValueError("Discover feed cursor must be a backfill-phase cursor")
+    if decoded_cursor is not None and decoded_cursor.phase not in DISCOVER_TIER_ORDER:
+        raise ValueError("Discover feed cursor must be a discover-tier cursor")
 
-    followed_business_ids = list(
-        Follow.objects.filter(follower=user).values_list("business_id", flat=True)
-    )
-    own_business_id = (
-        BusinessProfile.objects.filter(user=user).values_list("id", flat=True).first()
-    )
-    excluded_business_ids = set(followed_business_ids)
-    if own_business_id is not None:
-        excluded_business_ids.add(own_business_id)
+    ctx = _build_context(user)
 
-    items = fetch_backfill_tier(
-        excluded_business_ids, after=decoded_cursor, limit=page_size
-    )
+    if decoded_cursor is None:
+        items = _collect_from(
+            DISCOVER_TIER_ORDER[0], None, ctx, page_size, DISCOVER_TIER_ORDER
+        )
+    else:
+        items = _collect_from(
+            decoded_cursor.phase, decoded_cursor, ctx, page_size, DISCOVER_TIER_ORDER
+        )
+        if len(items) < page_size and getattr(settings, "FEED_WRAP_AROUND", True):
+            # Everything was seen: wrap around instead of running dry.
+            items = _fill_wrapped(ctx, DISCOVER_TIER_ORDER, items, page_size)
 
     next_cursor = None
     if len(items) >= page_size:
-        next_cursor = encode_cursor(items[-1].to_cursor(PHASE_BACKFILL))
+        last = items[-1]
+        next_cursor = encode_cursor(last.to_cursor(last.tier))
 
     return {"items": items, "next_cursor": next_cursor}

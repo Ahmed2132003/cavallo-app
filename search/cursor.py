@@ -4,10 +4,11 @@ Part P-064 STEP 1 — search app cursor: shape, encoding and decoding.
 Why a custom cursor (mirrors feed/cursor.py's own reasoning, P-059)
 --------------------------------------------------------------------
 core.pagination.StandardCursorPagination orders ONE queryset by ONE
-field. This endpoint merges two tables (BusinessProfile + Product) and
-sorts by (is_featured DESC, relevance-or-recency DESC) per this part's
-own execution prompt, so — exactly like feed/cursor.py before it — it
-needs a cursor that carries a composite position across both tables.
+field. This endpoint merges several tables (BusinessProfile + Product +
+Post + Reel) and sorts by (is_featured DESC, relevance-or-recency
+DESC) per this part's own execution prompt, so — exactly like
+feed/cursor.py before it — it needs a cursor that carries a composite
+position across the merged tables.
 Still strictly cursor-based (never offset/limit), per architecture
 Section 9 point 7.
 
@@ -36,7 +37,7 @@ A cursor is the position of the LAST item of the previous page:
     mode         "relevance" | "recency" — see above
     is_featured  whether that item's owning business is Featured
     secondary    the item's rank (relevance) or created_at (recency)
-    content_type "business" | "product"
+    content_type "business" | "product" | "post" | "reel"
     object_id    the item's primary key
 
 The next page resumes strictly AFTER that position, in the current
@@ -48,8 +49,8 @@ as feed/cursor.py / P-061)
     base64url( compact JSON ) with the "=" padding removed
 
 JSON keys (all required, no others allowed):
-    relevance mode: {"v":1,"m":"r","ft":0|1,"sec":<float>,"t":"business"|"product","id":<int>}
-    recency mode  : {"v":1,"m":"c","ft":0|1,"sec":"<ISO-8601 UTC>","t":"business"|"product","id":<int>}
+    relevance mode: {"v":1,"m":"r","ft":0|1,"sec":<float>,"t":"business"|"product"|"post"|"reel","id":<int>}
+    recency mode  : {"v":1,"m":"c","ft":0|1,"sec":"<ISO-8601 UTC>","t":"business"|"product"|"post"|"reel","id":<int>}
 
 Anything that does not match this exact shape, or whose mode does not
 match `expected_mode`, raises InvalidCursorError. The message is
@@ -75,12 +76,26 @@ _WIRE_MODE = {v: k for k, v in _MODE_WIRE.items()}
 
 CONTENT_TYPE_BUSINESS = "business"
 CONTENT_TYPE_PRODUCT = "product"
-CONTENT_TYPES = (CONTENT_TYPE_BUSINESS, CONTENT_TYPE_PRODUCT)
-# Tie-break between a Business and a Product that share the exact same
+CONTENT_TYPE_POST = "post"
+CONTENT_TYPE_REEL = "reel"
+CONTENT_TYPES = (
+    CONTENT_TYPE_BUSINESS,
+    CONTENT_TYPE_PRODUCT,
+    CONTENT_TYPE_POST,
+    CONTENT_TYPE_REEL,
+)
+# Tie-break between result types that share the exact same
 # (is_featured, secondary) key: lower rank sorts first in the
 # comparison below. Arbitrary but fixed, same role as
-# feed/cursor.py's own CONTENT_TYPE_RANK.
-CONTENT_TYPE_RANK = {CONTENT_TYPE_BUSINESS: 0, CONTENT_TYPE_PRODUCT: 1}
+# feed/cursor.py's own CONTENT_TYPE_RANK. Adding post/reel at the end
+# keeps the business/product ranks (and every cursor issued before
+# they existed) unchanged.
+CONTENT_TYPE_RANK = {
+    CONTENT_TYPE_BUSINESS: 0,
+    CONTENT_TYPE_PRODUCT: 1,
+    CONTENT_TYPE_POST: 2,
+    CONTENT_TYPE_REEL: 3,
+}
 
 _TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _KEYS = frozenset({"v", "m", "ft", "sec", "t", "id"})

@@ -106,7 +106,8 @@ class DiscoverFeedView(GenericAPIView):
 
     Authenticated only — same reasoning as HomeFeedView: excluding the
     user's followed businesses needs a user to resolve Follow rows for.
-    Backfill-tier-only (no following tier at all) — see
+    Serves the Home Feed's ranking tiers minus followed/own content
+    (interested -> similar -> nearby -> suggestions), never dry — see
     `get_discover_feed()`'s own docstring for why.
 
     Deliberately NOT cached, unlike HomeFeedView/P-060: this part's own
