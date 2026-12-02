@@ -1,7 +1,9 @@
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
+from django.db.models import Prefetch
 from rest_framework import serializers
 
-from content.models import Post, Reel
+from content.models import Post, PostImage, Reel
 from core.media import validate_upload
 from core.video_validation import validate_video_upload
 from moderation.models import ModerationLog, ModerationQueue
@@ -76,6 +78,99 @@ def _get_rejection_reason(obj):
     return log.reason if log else None
 
 
+# Part IM3: Post gallery helpers (mirror of IM2's product gallery).
+MAX_POST_IMAGES = 10
+_POST_IMAGE_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"]
+_POST_IMAGE_MAX_BYTES = 5 * 1024 * 1024
+
+
+def post_images_prefetch():
+    """Prefetch of the live gallery rows of a Post, ordered (position, id)."""
+    return Prefetch(
+        "images",
+        queryset=PostImage.objects.filter(is_deleted=False).order_by("position", "id"),
+    )
+
+
+def _live_post_images(post):
+    """Live PostImage rows of `post`, ordered. Uses the prefetch cache if set."""
+    return sorted(
+        (image for image in post.images.all() if not image.is_deleted),
+        key=lambda image: (image.position, image.id),
+    )
+
+
+def _file_url(file, context):
+    if not file:
+        return None
+    url = file.url
+    request = context.get("request")
+    return request.build_absolute_uri(url) if request is not None else url
+
+
+def _post_gallery(post, context):
+    return [
+        {
+            "id": image.id,
+            "url": _file_url(image.file, context),
+            "position": image.position,
+        }
+        for image in _live_post_images(post)
+    ]
+
+
+def _check_gallery_plan(post, live, *, cover, n_images, remove_ids):
+    """
+    Raise ValidationError (400) for an unknown/deleted/foreign removal id or
+    when the total of live images after this request would exceed
+    MAX_POST_IMAGES. Same counting rules as the update path below:
+    an uploaded cover replaces the current first image; a legacy cover with
+    no gallery rows is adopted (counted as 1) only when images are added.
+    """
+    live_ids = {image.id for image in live}
+    unknown = sorted(set(remove_ids) - live_ids)
+    if unknown:
+        raise serializers.ValidationError(
+            {
+                "remove_image_ids": [
+                    "Unknown image id(s) for this post: "
+                    + ", ".join(str(i) for i in unknown)
+                ]
+            }
+        )
+    removed = set(remove_ids)
+    if cover and live:
+        removed.add(live[0].id)
+    total = len([image for image in live if image.id not in removed])
+    if cover:
+        total += 1
+    elif post is not None and not live and n_images > 0 and bool(post.image):
+        total += 1  # legacy cover adopted as position 0
+    total += n_images
+    if total > MAX_POST_IMAGES:
+        raise serializers.ValidationError(
+            {"images": [f"A post can have at most {MAX_POST_IMAGES} images."]}
+        )
+
+
+def _sync_post_cover(post):
+    """
+    Keep Post.image equal to the first live gallery image (same stored file
+    name, never a copy). Clears the legacy cover only when no live image is
+    left.
+    """
+    first = (
+        PostImage.objects.filter(post=post, is_deleted=False)
+        .order_by("position", "id")
+        .first()
+    )
+    new_name = first.file.name if first else None
+    current = post.image.name if post.image else None
+    if new_name != current:
+        post.image = new_name
+        post.save(update_fields=["image", "updated_at"])
+
+
 class PostSerializer(serializers.ModelSerializer):
     """
     Write fields: caption, image. Everything else (id, business, status,
@@ -98,12 +193,128 @@ class PostSerializer(serializers.ModelSerializer):
             "business",
             "caption",
             "image",
+            "images",
+            "remove_image_ids",
             "status",
             "rejection_reason",
             "created_at",
             "updated_at",
         )
         read_only_fields = ("id", "business", "status", "created_at", "updated_at")
+
+    # Part IM3. Write-only inputs; the read key `images` is added in
+    # to_representation() as [{"id", "url", "position"}]. `image` keeps its
+    # old meaning and always equals the first live gallery image.
+    images = serializers.ListField(
+        child=serializers.FileField(),
+        write_only=True,
+        required=False,
+        allow_empty=True,
+    )
+    remove_image_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        write_only=True,
+        required=False,
+        allow_empty=True,
+    )
+
+    def validate_images(self, value):
+        if len(value) > MAX_POST_IMAGES:
+            raise serializers.ValidationError(
+                f"A post can have at most {MAX_POST_IMAGES} images."
+            )
+        for file in value:
+            validate_upload(
+                file,
+                allowed_mime_types=_POST_IMAGE_MIME_TYPES,
+                max_size_bytes=_POST_IMAGE_MAX_BYTES,
+            )
+        return value
+
+    def validate_remove_image_ids(self, value):
+        return list(dict.fromkeys(value))
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        post = self.instance
+        live = _live_post_images(post) if post is not None else []
+        _check_gallery_plan(
+            post,
+            live,
+            cover=attrs.get("image"),
+            n_images=len(attrs.get("images") or []),
+            remove_ids=attrs.get("remove_image_ids") or [],
+        )
+        return attrs
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["images"] = _post_gallery(instance, self.context)
+        return data
+
+    @transaction.atomic
+    def create(self, validated_data):
+        # `validated_data` is a fresh dict built by serializer.save(), so
+        # popping here does not touch serializer.validated_data (quota_guard).
+        cover = validated_data.pop("image", None)
+        images = list(validated_data.pop("images", None) or [])
+        validated_data.pop("remove_image_ids", None)
+        post = super().create(validated_data)
+        files = ([cover] if cover else []) + images
+        for position, file in enumerate(files):
+            PostImage.objects.create(post=post, file=file, position=position)
+        if files:
+            _sync_post_cover(post)
+        return post
+
+    def update(self, instance, validated_data):
+        images = list(validated_data.pop("images", None) or [])
+        remove_ids = list(validated_data.pop("remove_image_ids", None) or [])
+        cover = validated_data.get("image")
+        if "image" in validated_data and cover is None:
+            # Explicit null: legacy "clear the cover" only for a legacy-only
+            # post. With a gallery (or gallery edits in this request) it is
+            # ignored; the gallery owns the cover.
+            if images or remove_ids or _live_post_images(instance):
+                validated_data.pop("image")
+        if not (images or remove_ids or cover):
+            # Old-app path: no gallery change, exactly the previous behaviour.
+            return super().update(instance, validated_data)
+
+        validated_data.pop("image", None)
+        with transaction.atomic():
+            post = Post.objects.select_for_update().get(pk=instance.pk)
+            live = _live_post_images(post)
+            # Re-check under the lock (validate() ran before it).
+            _check_gallery_plan(
+                post, live, cover=cover, n_images=len(images), remove_ids=remove_ids
+            )
+            removed = set(remove_ids)
+            replaced = live[0] if (cover and live) else None
+            for image in live:
+                if image.id in removed or (replaced and image.id == replaced.id):
+                    image.delete()  # IM1 soft delete; frees the position
+            used = [
+                image.position
+                for image in live
+                if image.id not in removed and not (replaced and image.id == replaced.id)
+            ]
+            if cover:
+                position = replaced.position if replaced is not None else 0
+                PostImage.objects.create(post=post, file=cover, position=position)
+                used.append(position)
+            elif images and not live and post.image:
+                # Legacy cover with no gallery row: adopt as position 0,
+                # same stored file name (no copy).
+                PostImage.objects.create(post=post, file=post.image.name, position=0)
+                used.append(0)
+            next_position = max(used) + 1 if used else 0
+            for file in images:
+                PostImage.objects.create(post=post, file=file, position=next_position)
+                next_position += 1
+            post = super().update(post, validated_data)
+            _sync_post_cover(post)
+        return post
 
     def validate_image(self, value):
         if value:
@@ -233,6 +444,7 @@ class PostPublicSerializer(serializers.ModelSerializer):
             "is_featured",
             "caption",
             "image",
+            "images",
             "likes_count",
             "comments_count",
             "shares_count",
@@ -248,6 +460,12 @@ class PostPublicSerializer(serializers.ModelSerializer):
 
     def get_is_saved(self, obj):
         return _get_is_saved(obj, self.context)
+
+    # Part IM3: additive key; `image` above is unchanged for old app builds.
+    images = serializers.SerializerMethodField()
+
+    def get_images(self, obj):
+        return _post_gallery(obj, self.context)
 
 
 class ReelPublicSerializer(serializers.ModelSerializer):
