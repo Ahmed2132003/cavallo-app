@@ -432,6 +432,13 @@ def _fetch_content_entries(
         )
 
     qs = qs.select_related("business")
+    # Part IM3B: Post hits serialise `images` (PostPublicSerializer); prefetch
+    # the gallery. Reel has none. Local imports: module imports not visible.
+    from content.models import Post
+    from content.serializers import post_images_prefetch
+
+    if model is Post:
+        qs = qs.prefetch_related(post_images_prefetch())
     entries = []
     for obj in qs[:limit]:
         secondary = obj.score if relevance else obj.created_at
@@ -548,6 +555,10 @@ def _fetch_product_entries(
         )
 
     qs = qs.select_related("business")
+    # Part IM3B (IM2 carry-over): ProductSerializer reads `images`; prefetch.
+    from products.serializers import product_images_prefetch
+
+    qs = qs.prefetch_related(product_images_prefetch())
     entries = []
     for obj in qs[:limit]:
         secondary = obj.score if relevance else obj.created_at

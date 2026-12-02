@@ -12,6 +12,28 @@ from accounts.serializers import UserPublicSerializer
 from .models import Comment, Save
 
 
+def _gallery_for(content_object):
+    """
+    Part IM3B. Live gallery rows of a Post or Product as
+    [{"id", "url", "position"}], ordered (position, id). Same item shape as
+    the `images` key of PostSerializer/ProductSerializer. URLs are
+    request-less (relative), like the sibling `preview_image_url`.
+    Uses the prefetch cache when the caller set one.
+    """
+    rows = sorted(
+        (row for row in content_object.images.all() if not row.is_deleted),
+        key=lambda row: (row.position, row.id),
+    )
+    return [
+        {
+            "id": row.id,
+            "url": row.file.url if row.file else None,
+            "position": row.position,
+        }
+        for row in rows
+    ]
+
+
 def _preview_for(content_object):
     """
     Content-type-agnostic preview, same two-key contract as
@@ -25,15 +47,22 @@ def _preview_for(content_object):
     model that has nothing to do with the moderation queue.
     """
     if hasattr(content_object, "get_moderation_preview"):
-        return content_object.get_moderation_preview()
-
-    # Product fallback.
-    return {
-        "preview_text": (content_object.name or "")[:200],
-        "preview_image_url": (
-            content_object.image.url if content_object.image else None
-        ),
-    }
+        preview = dict(content_object.get_moderation_preview())
+    else:
+        # Product fallback.
+        preview = {
+            "preview_text": (content_object.name or "")[:200],
+            "preview_image_url": (
+                content_object.image.url if content_object.image else None
+            ),
+        }
+    # Part IM3B: additive `images` key for Post and Product (the two types
+    # with a gallery). Reel has no `images` relation and keeps the old shape.
+    # The old keys are untouched. chat's build_shared_content_payload() and
+    # SaveSerializer both go through this function.
+    if hasattr(content_object, "images"):
+        preview["images"] = _gallery_for(content_object)
+    return preview
 
 
 class SaveSerializer(serializers.ModelSerializer):

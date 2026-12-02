@@ -206,6 +206,7 @@ def fetch_following_tier(
         queryset = model.published_objects.filter(business_id__in=business_ids)
         queryset = exclude_locked_businesses(queryset)
         queryset = queryset.select_related("business")
+        queryset = _with_post_images(model, queryset)
         if after is not None:
             queryset = queryset.filter(_following_rows_after(content_type, after))
         for obj in queryset.order_by("-created_at", "-id")[:limit]:
@@ -213,6 +214,21 @@ def fetch_following_tier(
 
     entries.sort(key=following_sort_key, reverse=True)
     return entries[:limit]
+
+
+def _with_post_images(model, queryset):
+    """
+    Part IM3B. Prefetch the live gallery for Post querysets so that
+    PostPublicSerializer's `images` costs no query per feed item. Reel has
+    no gallery and is returned unchanged. (Imports are local on purpose:
+    keeps feed.services free of a new module-level dependency.)
+    """
+    from content.models import Post
+    from content.serializers import post_images_prefetch
+
+    if model is Post:
+        return queryset.prefetch_related(post_images_prefetch())
+    return queryset
 
 
 def fetch_backfill_tier(
@@ -246,6 +262,7 @@ def fetch_backfill_tier(
         queryset = queryset.select_related("business").order_by(
             "-business__is_featured_effective", "-created_at", "-id"
         )
+        queryset = _with_post_images(model, queryset)
         for obj in queryset[:limit]:
             entries.append(
                 FeedEntry(
