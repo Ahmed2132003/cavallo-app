@@ -14,6 +14,7 @@ from monetization.storage_usage import (
     TRACKED_FIELDS,
     forget_instance_files,
     purge_instance_files,
+    soft_delete_child_rows,
     sync_instance_files,
 )
 
@@ -40,6 +41,8 @@ def _on_saved(sender, instance, raw=False, update_fields=None, **kwargs):
         return
     if getattr(instance, "is_deleted", False):
         purge_instance_files(instance)
+        # IM1: a soft-deleted parent takes its gallery rows with it.
+        soft_delete_child_rows(instance)
         return
     sync_instance_files(instance, getattr(instance, "_storage_pending_sizes", None))
     instance._storage_pending_sizes = {}
