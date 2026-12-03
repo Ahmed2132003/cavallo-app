@@ -80,12 +80,15 @@ def quota_guard(business, serializer):
     files = {
         field: data[field] for field in TRACKED_FIELDS.get(label, ()) if data.get(field)
     }
-    if not files:
+    # IM2: a multi-file upload (`images`) counts the total of all its files.
+    gallery = data.get("images") or []
+    if not files and not gallery:
         yield
         return
 
     with transaction.atomic():
         BusinessProfile.all_objects.select_for_update().get(pk=business.pk)
         incoming = net_incoming_bytes(business, label, serializer.instance, files)
+        incoming += sum(file.size for file in gallery)
         ensure_quota_available(business, incoming)
         yield
