@@ -7,6 +7,7 @@ No real files are written: gallery rows use plain stored names.
 """
 
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -49,9 +50,9 @@ def test_preview_for_post_keeps_old_keys_and_adds_images(business):
     post = _post(business, 3)
     preview = _preview_for(post)
     assert preview["preview_text"] == "cap"
-    assert preview["preview_image_url"].endswith("posts/im3b-0.png")
+    assert urlparse(preview["preview_image_url"]).path.endswith("posts/im3b-0.png")
     assert [i["position"] for i in preview["images"]] == [0, 1, 2]
-    assert preview["images"][1]["url"].endswith("posts/im3b-1.png")
+    assert urlparse(preview["images"][1]["url"]).path.endswith("posts/im3b-1.png")
     assert set(preview["images"][0]) == {"id", "url", "position"}
 
 
@@ -60,7 +61,7 @@ def test_preview_for_legacy_post_without_gallery(business):
         business=business, caption="old", image="posts/legacy.png"
     )
     preview = _preview_for(post)
-    assert preview["preview_image_url"].endswith("posts/legacy.png")
+    assert urlparse(preview["preview_image_url"]).path.endswith("posts/legacy.png")
     assert preview["images"] == []
 
 
@@ -108,7 +109,7 @@ def test_feed_item_serializer_keeps_image_and_adds_images(business):
         FeedEntry(content_type=CONTENT_TYPE_POST, obj=post)
     ).data
     assert data["content_type"] == CONTENT_TYPE_POST
-    assert data["image"].endswith("posts/im3b-0.png")
+    assert urlparse(data["image"]).path.endswith("posts/im3b-0.png")
     assert len(data["images"]) == 2
 
 
@@ -122,7 +123,7 @@ def test_search_result_serializer_keeps_image_and_adds_images(business):
     )
     data = SearchResultSerializer(result).data
     assert data["result_type"] == SEARCH_CONTENT_TYPE_POST
-    assert data["image"].endswith("posts/im3b-0.png")
+    assert urlparse(data["image"]).path.endswith("posts/im3b-0.png")
     assert len(data["images"]) == 2
 
 
