@@ -281,13 +281,13 @@ class TestPaginationAndCursor:
 class TestCountryCityJoinThroughBusiness:
     def test_product_country_city_filter_joins_through_owning_business(self):
         cat = make_category()
-        cairo_biz = make_business("Cairo Biz", country="Egypt", city="Cairo")
+        cairo_biz = make_business("Cairo Biz", country="EG", city="Cairo")
         make_product(cairo_biz, cat, "Cairo Product", at=ts(1))
-        riyadh_biz = make_business("Riyadh Biz", country="Saudi Arabia", city="Riyadh")
+        riyadh_biz = make_business("Riyadh Biz", country="SA", city="Riyadh")
         make_product(riyadh_biz, cat, "Riyadh Product", at=ts(2))
 
         result = get_search_results(
-            SearchFilters(country="Egypt", city="Cairo"), q=None
+            SearchFilters(country="EG", city="Cairo"), q=None
         )
         product_names = {
             r.obj.name

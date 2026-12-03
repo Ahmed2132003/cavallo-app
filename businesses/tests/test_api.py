@@ -299,7 +299,7 @@ class TestBusinessProfileMeCreateAndUpdate:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
                 "category": fashion.id,
             },
@@ -320,7 +320,7 @@ class TestBusinessProfileMeCreateAndUpdate:
         payload = {
             "business_name": "Acme Trading",
             "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-            "country": "Egypt",
+            "country": "EG",
             "city": "Cairo",
         }
         first = api_client.post(BUSINESS_ME_URL, payload, format="json")
@@ -346,7 +346,7 @@ class TestBusinessProfileIDOR:
             {
                 "business_name": "Business B",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Alexandria",
             },
             format="json",
@@ -358,7 +358,7 @@ class TestBusinessProfileIDOR:
             {
                 "business_name": "Business A",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -420,7 +420,7 @@ class TestBusinessProfileAccountTypeGuard:
             {
                 "business_name": "Should Not Work",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -464,7 +464,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
                 "phone_number": "+20 100 123 4567",
             },
@@ -487,7 +487,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "No Phone Co",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Giza",
             },
             format="json",
@@ -503,7 +503,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -525,7 +525,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
                 "phone_number": "+966501234567",
             },
@@ -553,7 +553,7 @@ class TestCustomerProfileMe:
 
         create_response = api_client.post(
             CUSTOMER_ME_URL,
-            {"display_name": "John Doe", "country": "Egypt", "city": "Ismailia"},
+            {"display_name": "John Doe", "country": "EG", "city": "Ismailia"},
             format="json",
         )
         assert create_response.status_code == 201
@@ -579,14 +579,14 @@ class TestCustomerProfileMe:
         client_b.force_authenticate(user=user_b)
         profile_b = client_b.post(
             CUSTOMER_ME_URL,
-            {"display_name": "Customer B", "country": "Egypt", "city": "Cairo"},
+            {"display_name": "Customer B", "country": "EG", "city": "Cairo"},
             format="json",
         ).json()
 
         api_client.force_authenticate(user=user_a)
         create_a = api_client.post(
             CUSTOMER_ME_URL,
-            {"display_name": "Customer A", "country": "Egypt", "city": "Cairo"},
+            {"display_name": "Customer A", "country": "EG", "city": "Cairo"},
             format="json",
         )
         profile_a_id = create_a.json()["id"]
@@ -608,7 +608,7 @@ class TestCustomerProfileMe:
 
         response = api_client.post(
             CUSTOMER_ME_URL,
-            {"display_name": "Should Not Work", "country": "Egypt", "city": "Cairo"},
+            {"display_name": "Should Not Work", "country": "EG", "city": "Cairo"},
             format="json",
         )
         assert response.status_code == 400
@@ -725,7 +725,7 @@ class TestBusinessProfilePublicCacheInvalidation:
             {
                 "business_name": "Original Name",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -766,7 +766,7 @@ class TestBusinessProfilePublicCacheInvalidation:
             {
                 "business_name": "Same Name Throughout",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
