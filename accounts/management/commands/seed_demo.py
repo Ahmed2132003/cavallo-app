@@ -3,9 +3,11 @@ SD1 - seed_demo: deterministic, namespaced demo traders and customers.
 
     python manage.py seed_demo [--reset] [--traders 100] [--customers 100]
                                [--verify] [--password-file PATH]
+                               [--media]
 
-Scope: users, BusinessProfile / CustomerProfile and the Free plan only (no
-media, follows or content - those are SD2/SD3).
+Scope: users, BusinessProfile / CustomerProfile and the Free plan. With
+--media each trader also gets a product, a post and a reel
+(accounts/demo_media.py). Follows are SD3.
 
 * Namespace: usernames demo_t001.. / demo_c001.., emails
   <username>@demo.cavallo.test. Only rows matching BOTH are ever reset.
@@ -37,6 +39,7 @@ from django.db import transaction
 from django.db.models import Count
 from django.db.models.functions import Lower
 
+from accounts import demo_media
 from businesses.models import BusinessProfile, CustomerProfile
 from categories.models import Category
 from core.countries import COUNTRIES_BY_ISO2, normalize_iso2
@@ -127,6 +130,8 @@ def reset_demo():
         ).values_list("pk", flat=True)
     )
     Subscription.objects.filter(business__user_id__in=ids).delete()
+    # Content FKs to BusinessProfile are PROTECT, so it goes first.
+    demo_media.delete_media(ids)
     BusinessProfile._base_manager.filter(user_id__in=ids).delete()
     CustomerProfile._base_manager.filter(user_id__in=ids).delete()
     User.objects.filter(pk__in=ids).delete()
@@ -204,6 +209,9 @@ class Command(BaseCommand):
         parser.add_argument("--customers", type=int, default=100)
         parser.add_argument("--verify", action="store_true", help="Verify after seeding.")
         parser.add_argument(
+            "--media", action="store_true", help="Also seed trader media and content."
+        )
+        parser.add_argument(
             "--password-file",
             default="",
             help=f"Where the demo password is saved (default <BASE_DIR>/{DEFAULT_PASSWORD_FILE}).",
@@ -215,6 +223,8 @@ class Command(BaseCommand):
                 f"seed_demo refuses to run on {settings.SETTINGS_MODULE}."
             )
         traders, customers = options["traders"], options["customers"]
+        if options["media"] and traders > 0:
+            demo_media.preflight()
         if traders < 0 or customers < 0:
             raise CommandError("--traders and --customers must be >= 0.")
         if traders and not Plan.objects.filter(code="free").exists():
@@ -252,8 +262,16 @@ class Command(BaseCommand):
             self.stdout.write(f"Demo password (shown once): {password}")
             self.stdout.write(f"Saved to {pw_path}")
 
+        trader_names = [demo_username("t", i) for i in range(1, traders + 1)]
+        if options["media"]:
+            for username in trader_names:
+                used, quota = demo_media.seed_trader_media(username)
+                self.stdout.write(f"{username}: storage used {used} bytes of {quota}")
+
         if options["verify"]:
             problems = verify_demo(traders, customers)
+            if options["media"]:
+                problems += demo_media.verify_media(trader_names)
             if problems:
                 shown = "\n".join(problems[:20])
                 raise CommandError(f"Verification failed ({len(problems)} problems):\n{shown}")
