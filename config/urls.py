@@ -18,13 +18,17 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import include, path
 
-from core.views import health_check
+from core.views import countries_list, health_check
 
 urlpatterns = [
     path("admin/", admin.site.urls),
     # Part P-015: unauthenticated liveness/readiness probe for load
     # balancers and uptime monitors. See core/views.py.
     path("health/", health_check),
+    # Part CT1: public, cached list of the 22 Arab League countries
+    # (iso2, name_en, name_ar, dial_code). Plain Django view like health/
+    # above, so no DRF authentication applies. See core/views.py.
+    path("api/v1/countries/", countries_list, name="countries-list"),
     # Part P-017: first real API endpoint (registration). Part P-018
     # (login) and every later auth endpoint are added to
     # accounts/urls.py's own urlpatterns, not here.

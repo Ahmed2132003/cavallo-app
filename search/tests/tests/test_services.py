@@ -35,7 +35,7 @@ def ts(minutes: int) -> datetime:
 def make_business(
     name,
     *,
-    country="Egypt",
+    country="EG",
     city="Cairo",
     business_type="trader",
     featured=False,
@@ -68,6 +68,36 @@ def make_business(
 
 def make_category(name="Fashion"):
     return Category.objects.create(name=name)
+
+
+class TestCountryFilterIso2:
+    @staticmethod
+    def _ids(**filter_kwargs):
+        from search.services import build_business_queryset
+
+        qs = build_business_queryset(SearchFilters(**filter_kwargs))
+        return set(qs.values_list("pk", flat=True))
+
+    def test_search_filters_businesses_by_iso2_country(self):
+        egypt = make_business("Nile Traders", country="EG")
+        saudi = make_business("Riyadh Traders", country="SA", city="Riyadh")
+        assert self._ids(country="EG") == {egypt.pk}
+        assert self._ids(country="SA") == {saudi.pk}
+        assert self._ids(country=" eg ") == {egypt.pk}
+
+    def test_search_invalid_country_returns_no_unintended_matches(self):
+        make_business("Nile Traders", country="EG")
+        make_business("Legacy Traders", country="Egypt")
+        for bad in ("Egypt", "مصر", "XX", "E"):
+            assert self._ids(country=bad) == set()
+
+    def test_country_filter_combines_with_other_filters(self):
+        factory = make_business("Nile Factory", country="EG", business_type="factory")
+        make_business("Nile Trader", country="EG", business_type="trader")
+        make_business("Riyadh Factory", country="SA", business_type="factory")
+        assert self._ids(country="EG", business_type="factory") == {factory.pk}
+        assert len(self._ids(country="EG")) == 2
+        assert len(self._ids(business_type="factory")) == 2
 
 
 def make_product(business, category, name, *, price="100.00", at=None):
@@ -251,13 +281,13 @@ class TestPaginationAndCursor:
 class TestCountryCityJoinThroughBusiness:
     def test_product_country_city_filter_joins_through_owning_business(self):
         cat = make_category()
-        cairo_biz = make_business("Cairo Biz", country="Egypt", city="Cairo")
+        cairo_biz = make_business("Cairo Biz", country="EG", city="Cairo")
         make_product(cairo_biz, cat, "Cairo Product", at=ts(1))
-        riyadh_biz = make_business("Riyadh Biz", country="Saudi Arabia", city="Riyadh")
+        riyadh_biz = make_business("Riyadh Biz", country="SA", city="Riyadh")
         make_product(riyadh_biz, cat, "Riyadh Product", at=ts(2))
 
         result = get_search_results(
-            SearchFilters(country="Egypt", city="Cairo"), q=None
+            SearchFilters(country="EG", city="Cairo"), q=None
         )
         product_names = {
             r.obj.name

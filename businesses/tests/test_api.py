@@ -34,10 +34,217 @@ def api_client():
 
 BUSINESS_ME_URL = reverse("businesses:business-me")
 CUSTOMER_ME_URL = reverse("customers:customer-me")
+COUNTRIES_URL = reverse("countries-list")
+COUNTRIES_CACHE_KEY = "countries:list:v1"
+INVALID_COUNTRY_MESSAGE = "Invalid country code. Please provide a valid ISO2 country code."
 
 
 def _business_public_url(pk):
     return reverse("businesses:business-public", kwargs={"pk": pk})
+
+
+def _business_payload(**overrides) -> dict:
+    payload = {
+        "business_name": "Acme Trading",
+        "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
+        "country": "EG",
+        "city": "Cairo",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _customer_payload(**overrides) -> dict:
+    payload = {"display_name": "Sara", "country": "EG", "city": "Cairo"}
+    payload.update(overrides)
+    return payload
+
+
+class TestCountriesEndpoint:
+    @pytest.fixture(autouse=True)
+    def _fresh_cache(self):
+        cache.clear()
+
+    def test_countries_endpoint_returns_22_arab_countries(self, api_client):
+        response = api_client.get(COUNTRIES_URL)
+        assert response.status_code == 200
+        items = response.json()
+        assert len(items) == 22
+        assert len({item["iso2"] for item in items}) == 22
+
+    def test_countries_endpoint_has_required_fields(self, api_client):
+        items = api_client.get(COUNTRIES_URL).json()
+        for item in items:
+            assert set(item) == {"iso2", "name_en", "name_ar", "dial_code"}
+        egypt = next(item for item in items if item["iso2"] == "EG")
+        assert egypt == {
+            "iso2": "EG",
+            "name_en": "Egypt",
+            "name_ar": "مصر",
+            "dial_code": "+20",
+        }
+
+    def test_countries_endpoint_is_public(self, api_client):
+        # No force_authenticate(): anonymous access must be HTTP 200.
+        assert api_client.get(COUNTRIES_URL).status_code == 200
+
+    def test_countries_endpoint_rejects_non_get_methods(self, api_client):
+        for method in ("post", "put", "patch", "delete"):
+            assert getattr(api_client, method)(COUNTRIES_URL).status_code == 405
+
+    def test_countries_endpoint_is_cached(self, api_client):
+        first = api_client.get(COUNTRIES_URL).json()
+        assert cache.get(COUNTRIES_CACHE_KEY) is not None
+        assert api_client.get(COUNTRIES_URL).json() == first
+
+
+class TestCountryWriteValidation:
+    def test_business_profile_accepts_iso2_country(self, api_client):
+        api_client.force_authenticate(user=_make_user("business", "ct1-biz-ok@example.com"))
+        response = api_client.post(BUSINESS_ME_URL, _business_payload(), format="json")
+        assert response.status_code == 201
+        assert response.json()["country"] == "EG"
+
+    def test_business_profile_normalizes_case_and_whitespace(self, api_client):
+        api_client.force_authenticate(user=_make_user("business", "ct1-biz-case@example.com"))
+        response = api_client.post(
+            BUSINESS_ME_URL, _business_payload(country=" eg "), format="json"
+        )
+        assert response.status_code == 201
+        assert response.json()["country"] == "EG"
+
+    def test_customer_profile_accepts_iso2_country(self, api_client):
+        api_client.force_authenticate(user=_make_user("customer", "ct1-cus-ok@example.com"))
+        response = api_client.post(CUSTOMER_ME_URL, _customer_payload(), format="json")
+        assert response.status_code == 201
+        assert response.json()["country"] == "EG"
+
+    @pytest.mark.parametrize("country", ["Egypt", "مصر"])
+    def test_business_profile_rejects_country_name(self, api_client, country):
+        api_client.force_authenticate(user=_make_user("business", "ct1-biz-name@example.com"))
+        response = api_client.post(
+            BUSINESS_ME_URL, _business_payload(country=country), format="json"
+        )
+        assert response.status_code == 400
+        assert not BusinessProfile.objects.exists()
+
+    @pytest.mark.parametrize("country", ["Egypt", "مصر"])
+    def test_customer_profile_rejects_country_name(self, api_client, country):
+        api_client.force_authenticate(user=_make_user("customer", "ct1-cus-name@example.com"))
+        response = api_client.post(
+            CUSTOMER_ME_URL, _customer_payload(country=country), format="json"
+        )
+        assert response.status_code == 400
+        assert not CustomerProfile.objects.exists()
+
+    def test_business_profile_rejects_invalid_iso2(self, api_client):
+        api_client.force_authenticate(user=_make_user("business", "ct1-biz-xx@example.com"))
+        response = api_client.post(
+            BUSINESS_ME_URL, _business_payload(country="XX"), format="json"
+        )
+        assert response.status_code == 400
+
+    def test_customer_profile_rejects_invalid_iso2(self, api_client):
+        api_client.force_authenticate(user=_make_user("customer", "ct1-cus-xx@example.com"))
+        response = api_client.post(
+            CUSTOMER_ME_URL, _customer_payload(country="XX"), format="json"
+        )
+        assert response.status_code == 400
+
+    def test_business_patch_rejects_country_name(self, api_client):
+        api_client.force_authenticate(user=_make_user("business", "ct1-biz-patch@example.com"))
+        api_client.post(BUSINESS_ME_URL, _business_payload(), format="json")
+        response = api_client.patch(BUSINESS_ME_URL, {"country": "Egypt"}, format="json")
+        assert response.status_code == 400
+        assert BusinessProfile.objects.get().country == "EG"
+
+    def test_country_error_is_attached_to_country_field(self):
+        from businesses.serializers import (
+            BusinessProfileSerializer,
+            CustomerProfileSerializer,
+        )
+
+        for serializer in (
+            BusinessProfileSerializer(data=_business_payload(country="Egypt")),
+            CustomerProfileSerializer(data=_customer_payload(country="XX")),
+        ):
+            assert not serializer.is_valid()
+            assert list(serializer.errors) == ["country"]
+            assert serializer.errors["country"][0] == INVALID_COUNTRY_MESSAGE
+
+
+def _business_with_country(country):
+    n = User.objects.count()
+    user = _make_user("business", f"ct1-mig-biz-{n}@example.com")
+    return BusinessProfile.objects.create(
+        user=user,
+        business_name=f"Biz {n}",
+        business_type=BusinessProfile.BUSINESS_TYPE_TRADER,
+        country=country,
+        city="Cairo",
+    )
+
+
+def _customer_with_country(country):
+    n = User.objects.count()
+    user = _make_user("customer", f"ct1-mig-cus-{n}@example.com")
+    return CustomerProfile.objects.create(
+        user=user, display_name=f"Cus {n}", country=country, city="Cairo"
+    )
+
+
+def _run_country_migration():
+    # Calls the migration's forward function directly (current app registry);
+    # it does not replay the migration graph.
+    import importlib
+
+    from django.apps import apps
+
+    module = importlib.import_module("businesses.migrations.0012_ct1_country_iso2")
+    module.map_legacy_countries(apps, None)
+
+
+class TestCountryDataMigration:
+    def test_migration_is_safe_on_empty_tables(self):
+        _run_country_migration()
+
+    def test_english_names_map_case_insensitively_with_trimming(self):
+        rows = {
+            raw: _business_with_country(raw)
+            for raw in ("Egypt", "egypt", "  EGYPT ", "Saudi Arabia", "eg")
+        }
+        _run_country_migration()
+        expected = {"Egypt": "EG", "egypt": "EG", "  EGYPT ": "EG", "Saudi Arabia": "SA", "eg": "EG"}
+        for raw, profile in rows.items():
+            profile.refresh_from_db()
+            assert profile.country == expected[raw]
+
+    def test_arabic_names_map_to_iso2(self):
+        rows = {
+            raw: _business_with_country(raw)
+            for raw in ("مصر", " مصر ", "عمان", "الإمارات العربية المتحدة")
+        }
+        _run_country_migration()
+        expected = {"مصر": "EG", " مصر ": "EG", "عمان": "OM", "الإمارات العربية المتحدة": "AE"}
+        for raw, profile in rows.items():
+            profile.refresh_from_db()
+            assert profile.country == expected[raw]
+
+    def test_both_models_migrated_and_unmatched_left_untouched_and_reported(self, capsys):
+        egypt_biz = _business_with_country("Egypt")
+        odd_biz = _business_with_country("Atlantis")
+        egypt_cus = _customer_with_country("مصر")
+        odd_cus = _customer_with_country("Narnia")
+        _run_country_migration()
+        for profile in (egypt_biz, odd_biz, egypt_cus, odd_cus):
+            profile.refresh_from_db()
+        assert egypt_biz.country == "EG"
+        assert egypt_cus.country == "EG"
+        assert odd_biz.country == "Atlantis"
+        assert odd_cus.country == "Narnia"
+        output = capsys.readouterr().out
+        assert "Atlantis" in output and "Narnia" in output
+        assert "BusinessProfile" in output and "CustomerProfile" in output
 
 
 class TestBusinessProfileMeCreateAndUpdate:
@@ -50,7 +257,7 @@ class TestBusinessProfileMeCreateAndUpdate:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -92,7 +299,7 @@ class TestBusinessProfileMeCreateAndUpdate:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
                 "category": fashion.id,
             },
@@ -113,7 +320,7 @@ class TestBusinessProfileMeCreateAndUpdate:
         payload = {
             "business_name": "Acme Trading",
             "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-            "country": "Egypt",
+            "country": "EG",
             "city": "Cairo",
         }
         first = api_client.post(BUSINESS_ME_URL, payload, format="json")
@@ -139,7 +346,7 @@ class TestBusinessProfileIDOR:
             {
                 "business_name": "Business B",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Alexandria",
             },
             format="json",
@@ -151,7 +358,7 @@ class TestBusinessProfileIDOR:
             {
                 "business_name": "Business A",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -213,7 +420,7 @@ class TestBusinessProfileAccountTypeGuard:
             {
                 "business_name": "Should Not Work",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -257,7 +464,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
                 "phone_number": "+20 100 123 4567",
             },
@@ -280,7 +487,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "No Phone Co",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Giza",
             },
             format="json",
@@ -296,7 +503,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -318,7 +525,7 @@ class TestBusinessProfilePhoneNumber:
             {
                 "business_name": "Acme Trading",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
                 "phone_number": "+966501234567",
             },
@@ -346,7 +553,7 @@ class TestCustomerProfileMe:
 
         create_response = api_client.post(
             CUSTOMER_ME_URL,
-            {"display_name": "John Doe", "country": "Egypt", "city": "Ismailia"},
+            {"display_name": "John Doe", "country": "EG", "city": "Ismailia"},
             format="json",
         )
         assert create_response.status_code == 201
@@ -372,14 +579,14 @@ class TestCustomerProfileMe:
         client_b.force_authenticate(user=user_b)
         profile_b = client_b.post(
             CUSTOMER_ME_URL,
-            {"display_name": "Customer B", "country": "Egypt", "city": "Cairo"},
+            {"display_name": "Customer B", "country": "EG", "city": "Cairo"},
             format="json",
         ).json()
 
         api_client.force_authenticate(user=user_a)
         create_a = api_client.post(
             CUSTOMER_ME_URL,
-            {"display_name": "Customer A", "country": "Egypt", "city": "Cairo"},
+            {"display_name": "Customer A", "country": "EG", "city": "Cairo"},
             format="json",
         )
         profile_a_id = create_a.json()["id"]
@@ -401,7 +608,7 @@ class TestCustomerProfileMe:
 
         response = api_client.post(
             CUSTOMER_ME_URL,
-            {"display_name": "Should Not Work", "country": "Egypt", "city": "Cairo"},
+            {"display_name": "Should Not Work", "country": "EG", "city": "Cairo"},
             format="json",
         )
         assert response.status_code == 400
@@ -518,7 +725,7 @@ class TestBusinessProfilePublicCacheInvalidation:
             {
                 "business_name": "Original Name",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",
@@ -559,7 +766,7 @@ class TestBusinessProfilePublicCacheInvalidation:
             {
                 "business_name": "Same Name Throughout",
                 "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
             },
             format="json",

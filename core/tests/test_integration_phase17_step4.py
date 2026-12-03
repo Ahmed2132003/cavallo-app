@@ -69,7 +69,7 @@ def _register_customer(email):
     client = _register_and_login(email, "customer")
     profile = client.post(
         "/api/v1/customers/me/",
-        {"display_name": "S4 Customer", "country": "Egypt", "city": "Giza"},
+        {"display_name": "S4 Customer", "country": "EG", "city": "Giza"},
         format="json",
     )
     assert profile.status_code in (200, 201), profile.content

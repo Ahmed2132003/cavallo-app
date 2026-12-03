@@ -28,6 +28,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from phonenumbers import NumberParseException
 from rest_framework import serializers
 
+from core.countries import normalize_iso2
 from core.media import validate_upload
 
 from .models import BusinessProfile, CustomerProfile
@@ -36,6 +37,24 @@ from .models import BusinessProfile, CustomerProfile
 # plenty for a round avatar the app shows at 32-96 px.
 _ALLOWED_AVATAR_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"]
 _MAX_AVATAR_SIZE_BYTES = 5 * 1024 * 1024
+
+_INVALID_COUNTRY_MESSAGE = (
+    "Invalid country code. Please provide a valid ISO2 country code."
+)
+
+
+def _validate_country_code(value):
+    """
+    Part CT1. Strict write-side check shared by both profile serializers:
+    only a registered ISO2 code is accepted (trimmed, case-insensitive,
+    stored upper-case). Country names such as "Egypt" or "مصر" and unknown
+    codes such as "XX" raise a field error on `country`. Blank/missing values
+    never reach this function; DRF's own required/blank rules handle them.
+    """
+    code = normalize_iso2(value)
+    if code is None:
+        raise serializers.ValidationError(_INVALID_COUNTRY_MESSAGE)
+    return code
 
 
 class BusinessProfileSerializer(serializers.ModelSerializer):
@@ -88,6 +107,10 @@ class BusinessProfileSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "follower_count"]
 
+    def validate_country(self, value):
+        """Part CT1. ISO2 code only; see _validate_country_code()."""
+        return _validate_country_code(value)
+
     def validate_phone_number(self, value):
         """
         Part P-027. Optional field — an empty value (the "no phone on
@@ -138,6 +161,10 @@ class CustomerProfileSerializer(serializers.ModelSerializer):
         model = CustomerProfile
         fields = ["id", "display_name", "country", "city"]
         read_only_fields = ["id"]
+
+    def validate_country(self, value):
+        """Part CT1. ISO2 code only; see _validate_country_code()."""
+        return _validate_country_code(value)
 
 
 class BusinessProfileOwnerSerializer(BusinessProfileSerializer):

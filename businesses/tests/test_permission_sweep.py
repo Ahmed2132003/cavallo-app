@@ -29,12 +29,12 @@ pytestmark = pytest.mark.django_db
 _BUSINESS_PAYLOAD = {
     "business_name": "Sweep Biz",
     "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-    "country": "Egypt",
+    "country": "EG",
     "city": "Cairo",
 }
 _CUSTOMER_PAYLOAD = {
     "display_name": "Sweep Customer",
-    "country": "Egypt",
+    "country": "EG",
     "city": "Cairo",
 }
 

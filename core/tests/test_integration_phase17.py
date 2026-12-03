@@ -137,7 +137,7 @@ class TestPhase17Steps1To4:
             {
                 "business_name": "P094 Atelier",
                 "business_type": "trader",
-                "country": "Egypt",
+                "country": "EG",
                 "city": "Cairo",
                 "description": "Integration pass business",
                 "category": category.id,
@@ -256,7 +256,7 @@ class TestPhase17Steps1To4:
         assert customer_me.json()["account_type"] == "customer"
         customer_profile = customer_client.post(
             "/api/v1/customers/me/",
-            {"display_name": "P094 Customer", "country": "Egypt", "city": "Giza"},
+            {"display_name": "P094 Customer", "country": "EG", "city": "Giza"},
             format="json",
         )
         assert customer_profile.status_code in (200, 201), customer_profile.content
@@ -302,7 +302,7 @@ def _publish_business(
         {
             "business_name": name,
             "business_type": "trader",
-            "country": "Egypt",
+            "country": "EG",
             "city": city,
             "description": "Integration pass business",
             "category": category.id,
@@ -396,7 +396,7 @@ class TestPhase17Steps5To8:
         customer = _register_and_login("p094-s2-customer@example.com", "customer")
         profile = customer.post(
             "/api/v1/customers/me/",
-            {"display_name": "S2 Customer", "country": "Egypt", "city": "Giza"},
+            {"display_name": "S2 Customer", "country": "EG", "city": "Giza"},
             format="json",
         )
         assert profile.status_code in (200, 201), profile.content
@@ -408,7 +408,7 @@ class TestPhase17Steps5To8:
         assert ("business", b2["business_id"]) not in found
         assert ("product", b2["product_id"]) not in found
 
-        found = _search(customer, q="Zephyr", country="Egypt", category=category.id)
+        found = _search(customer, q="Zephyr", country="EG", category=category.id)
         assert ("business", b1["business_id"]) in found
 
         assert _search(customer, q="Zephyr", country="Narnia") == set()
@@ -595,7 +595,7 @@ class TestPhase17Steps9To10Rest:
         customer = _register_and_login("p094-s3-customer@example.com", "customer")
         profile = customer.post(
             "/api/v1/customers/me/",
-            {"display_name": "S3 Customer", "country": "Egypt", "city": "Giza"},
+            {"display_name": "S3 Customer", "country": "EG", "city": "Giza"},
             format="json",
         )
         assert profile.status_code in (200, 201), profile.content
@@ -770,7 +770,7 @@ def _make_chat_actors():
         user=business_user,
         business_name="Async Atelier",
         business_type="trader",
-        country="Egypt",
+        country="EG",
         city="Cairo",
         category=category,
     )

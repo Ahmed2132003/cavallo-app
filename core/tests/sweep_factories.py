@@ -33,7 +33,7 @@ def make_business(name="Sweep Biz"):
         user=make_user("business", "sweep-biz"),
         business_name=name,
         business_type="trader",
-        country="Egypt",
+        country="EG",
         city="Cairo",
     )
 

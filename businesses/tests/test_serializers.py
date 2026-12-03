@@ -22,7 +22,7 @@ def _base_payload(**overrides) -> dict:
     payload = {
         "business_name": "Acme Trading",
         "business_type": BusinessProfile.BUSINESS_TYPE_TRADER,
-        "country": "Egypt",
+        "country": "EG",
         "city": "Cairo",
     }
     payload.update(overrides)
