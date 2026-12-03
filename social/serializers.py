@@ -108,6 +108,24 @@ class CommentCreateSerializer(serializers.Serializer):
     text = serializers.CharField(max_length=COMMENT_MAX_LENGTH)
 
 
+# Part CN1: last-resort name for a comment author who has no name anywhere.
+# A neutral literal on purpose: never the username or the e-mail.
+COMMENT_AUTHOR_FALLBACK_NAME = "User"
+
+
+class CommentAuthorPublicSerializer(UserPublicSerializer):
+    """
+    UserPublicSerializer for comment authors (Part CN1): same two keys and
+    same name order, but ``display_name`` is never empty.
+
+    Kept as a subclass so the "" fallback of UserPublicSerializer stays
+    unchanged for its other callers.
+    """
+
+    def get_display_name(self, user):
+        return super().get_display_name(user) or COMMENT_AUTHOR_FALLBACK_NAME
+
+
 class CommentSerializer(serializers.ModelSerializer):
     """
     Public representation of a Comment. `reports_count` is deliberately
@@ -119,7 +137,7 @@ class CommentSerializer(serializers.ModelSerializer):
     content_type = serializers.SerializerMethodField()
     # Part P-116A-2b: public info of the comment author. The bare `user` id
     # stays as it is. Needs select_related(user, profiles) on the queryset.
-    user_public = UserPublicSerializer(source="user", read_only=True)
+    user_public = CommentAuthorPublicSerializer(source="user", read_only=True)
 
     class Meta:
         model = Comment
