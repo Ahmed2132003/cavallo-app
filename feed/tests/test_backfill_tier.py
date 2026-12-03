@@ -141,7 +141,8 @@ class TestBackfillTierEdgeCases(TestCase):
             assert fetch_backfill_tier([], after=None, limit=-1) == []
 
     def test_runs_exactly_one_query_per_content_type(self):
-        with self.assertNumQueries(2):
+        # IM3: one query per content type, plus one batched prefetch of the posts' image gallery.
+        with self.assertNumQueries(3):
             fetch_backfill_tier([], after=None, limit=10)
 
     def test_empty_exclusion_list_excludes_nothing(self):

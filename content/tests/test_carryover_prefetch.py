@@ -63,6 +63,7 @@ def _get_saves(user):
 
 def test_saved_list_images_cost_no_query_per_row(business):
     _save(business.user, _post(business, "c0"))
+    _get_saves(business.user)  # warm-up: first call fills the ContentType cache (one extra query)
     one, queries_one = _get_saves(business.user)
     for n in (1, 2):
         _save(business.user, _post(business, f"c{n}"))

@@ -193,7 +193,8 @@ class TestFollowingTierEdgeCases(TestCase):
             assert fetch_following_tier([self.biz.id], after=None, limit=-3) == []
 
     def test_runs_exactly_one_query_per_content_type(self):
-        with self.assertNumQueries(2):
+        # IM3: one query per content type, plus one batched prefetch of the posts' image gallery.
+        with self.assertNumQueries(3):
             fetch_following_tier([self.biz.id], after=None, limit=10)
 
     def test_accepts_any_iterable_of_ids(self):
