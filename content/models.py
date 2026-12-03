@@ -83,6 +83,47 @@ class Post(Moderatable, TimestampedModel, SoftDeleteModel):
         }
 
 
+class PostImage(TimestampedModel, SoftDeleteModel):
+    """One image of a Post gallery (Part IM1).
+
+    `Post.image` stays as the legacy cover and is still written.
+    Positions start at 0, and (post, position) is unique among live rows
+    (conditional on is_deleted=False, so a soft-deleted image frees its
+    position). Soft delete follows the parent: see ProductImage and
+    monetization.storage_usage.soft_delete_child_rows.
+
+    `business_id` is a read-only property taken from the parent so the
+    storage ledger can attribute the bytes to the right business.
+    """
+
+    post = models.ForeignKey(
+        Post,
+        on_delete=models.CASCADE,
+        related_name="images",
+    )
+    file = models.FileField(upload_to="posts/")
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        verbose_name = "Post Image"
+        verbose_name_plural = "Post Images"
+        ordering = ["position", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["post", "position"],
+                condition=models.Q(is_deleted=False),
+                name="postimage_unique_position",
+            ),
+        ]
+
+    @property
+    def business_id(self):
+        return self.post.business_id
+
+    def __str__(self):
+        return f"PostImage({self.pk}) post={self.post_id} pos={self.position}"
+
+
 class ReelPublishedManager(PublishedManager):
     """
     Part P-043. Reel-only extra condition: also require

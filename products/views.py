@@ -43,7 +43,18 @@ from monetization.permissions import HasActiveSubscription
 from monetization.visibility import exclude_locked_businesses
 
 from .models import Product, ProductVariant
-from .serializers import ProductSerializer, ProductVariantWriteSerializer
+from .serializers import (
+    ProductSerializer,
+    ProductVariantWriteSerializer,
+    product_images_prefetch,
+)
+
+
+def _with_related(queryset):
+    """Everything ProductSerializer reads, loaded without per-row queries."""
+    return queryset.select_related("business").prefetch_related(
+        "variants", product_images_prefetch()
+    )
 
 
 class ProductListCreateView(generics.ListCreateAPIView):
@@ -83,7 +94,7 @@ class ProductListCreateView(generics.ListCreateAPIView):
             # BusinessProfileMeView's own GET-returns-empty-ish/POST-
             # gates-onboarding split in spirit.
             return Product.objects.none()
-        return Product.objects.filter(business=business)
+        return _with_related(Product.objects.filter(business=business))
 
     def perform_create(self, serializer):
         business = getattr(self.request.user, "business_profile", None)
@@ -134,7 +145,7 @@ class ProductDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def get_queryset(self):
         # BE-06: a locked merchant's product is a 404 on public reads.
-        queryset = Product.objects.all()
+        queryset = _with_related(Product.objects.all())
         if self.request.method in permissions.SAFE_METHODS:
             queryset = exclude_locked_businesses(queryset)
         return queryset
@@ -191,7 +202,7 @@ class ProductPublicListView(generics.ListAPIView):
     pagination_class = StandardCursorPagination
 
     def get_queryset(self):
-        queryset = Product.objects.filter(is_active=True).select_related("business")
+        queryset = _with_related(Product.objects.filter(is_active=True))
         queryset = exclude_locked_businesses(queryset)
         business_id = self.request.query_params.get("business_id")
         if business_id is not None:

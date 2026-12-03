@@ -25,7 +25,7 @@ import logging
 from django.apps import apps
 from django.core.files.storage import default_storage
 from django.db import transaction
-from django.db.models import Sum, Value
+from django.db.models import Exists, OuterRef, Q, Sum, Value
 from django.db.models.functions import Coalesce
 
 from monetization.models import StoredFile
@@ -37,7 +37,66 @@ TRACKED_FIELDS = {
     "content.Post": ("image",),
     "content.Reel": ("video", "thumbnail"),
     "stories.Story": ("media",),
+    # IM1: gallery rows. Their business comes from the parent (the model
+    # exposes it as a read-only `business_id` property).
+    "products.ProductImage": ("file",),
+    "content.PostImage": ("file",),
 }
+
+# IM1 accounting rule (no double count): the backfill reuses the legacy
+# cover's file name for the position-0 gallery row, so both ledger rows
+# point at the same bytes. A legacy cover row (Product.image / Post.image)
+# is NOT summed while a gallery row of the same business holds the same
+# file name. Every other row is summed as before. If the gallery row is
+# deleted but the cover still references the file, the cover row counts
+# again (the file is kept, see _schedule_file_deletion).
+CHILD_PARENT_FIELDS = {
+    "products.ProductImage": "product",
+    "content.PostImage": "post",
+}
+PARENT_CHILDREN = {
+    "products.Product": ("products.ProductImage",),
+    "content.Post": ("content.PostImage",),
+}
+LEGACY_COVER_LABELS = tuple(PARENT_CHILDREN)
+CHILD_LABELS = tuple(CHILD_PARENT_FIELDS)
+
+
+def _live_rows(label, model, business_id):
+    """Rows of ``label`` of one business that must be in the ledger."""
+    parent = CHILD_PARENT_FIELDS.get(label)
+    if parent is None:
+        return model._base_manager.filter(business_id=business_id, is_deleted=False)
+    return model._base_manager.filter(
+        **{
+            f"{parent}__business_id": business_id,
+            f"{parent}__is_deleted": False,
+            "is_deleted": False,
+        }
+    )
+
+
+def _deleted_rows(label, model, business_id):
+    """Soft-deleted rows (a gallery row also counts if its parent is)."""
+    parent = CHILD_PARENT_FIELDS.get(label)
+    if parent is None:
+        return model._base_manager.filter(business_id=business_id, is_deleted=True)
+    return model._base_manager.filter(
+        Q(is_deleted=True) | Q(**{f"{parent}__is_deleted": True}),
+        **{f"{parent}__business_id": business_id},
+    )
+
+
+def soft_delete_child_rows(parent):
+    """
+    Soft delete the gallery rows of a soft-deleted ``parent``. Each child
+    save runs the normal signal path, which purges its ledger row and file.
+    """
+    for child_label in PARENT_CHILDREN.get(parent._meta.label, ()):
+        model = apps.get_model(child_label)
+        field = CHILD_PARENT_FIELDS[child_label]
+        for child in model.all_objects.filter(**{field: parent, "is_deleted": False}):
+            child.delete()
 
 
 def _pk(business):
@@ -78,9 +137,18 @@ def _schedule_file_deletion(names):
 
 def get_used_bytes(business):
     """Bytes currently used by ``business`` (a BusinessProfile or its pk)."""
-    total = StoredFile.objects.filter(business_id=_pk(business)).aggregate(
-        total=Coalesce(Sum("size_bytes"), Value(0))
-    )["total"]
+    rows = StoredFile.objects.filter(business_id=_pk(business)).annotate(
+        covered_by_gallery=Exists(
+            StoredFile.objects.filter(
+                business_id=OuterRef("business_id"),
+                file_name=OuterRef("file_name"),
+                model__in=CHILD_LABELS,
+            )
+        )
+    )
+    total = rows.exclude(
+        model__in=LEGACY_COVER_LABELS, field="image", covered_by_gallery=True
+    ).aggregate(total=Coalesce(Sum("size_bytes"), Value(0)))["total"]
     return int(total)
 
 
@@ -174,9 +242,9 @@ def recompute_used_bytes(business, refresh_sizes=False, purge_deleted=False):
     if purge_deleted:
         for label in TRACKED_FIELDS:
             model = apps.get_model(label)
-            for obj in model._base_manager.filter(
-                business_id=business_id, is_deleted=True
-            ).iterator(chunk_size=500):
+            for obj in _deleted_rows(label, model, business_id).iterator(
+                chunk_size=500
+            ):
                 if any(_file_name(obj, f) for f in TRACKED_FIELDS[label]):
                     purge_instance_files(obj)
 
@@ -188,7 +256,7 @@ def recompute_used_bytes(business, refresh_sizes=False, purge_deleted=False):
         seen = set()
         for label, fields in TRACKED_FIELDS.items():
             model = apps.get_model(label)
-            qs = model._base_manager.filter(business_id=business_id, is_deleted=False)
+            qs = _live_rows(label, model, business_id)
             for obj in qs.iterator(chunk_size=500):
                 for field in fields:
                     name = _file_name(obj, field)

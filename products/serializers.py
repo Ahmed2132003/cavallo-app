@@ -29,11 +29,13 @@ that locks this in.
 """
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.db.models import Prefetch
 from rest_framework import serializers
 
 from core.media import validate_upload
 
-from .models import Product, ProductVariant
+from .models import Product, ProductImage, ProductVariant
 
 # Part P-013's own convention (see core/tests/test_media.py and its
 # handoff note): a fixed, explicit allow-list per upload site, never a
@@ -41,6 +43,48 @@ from .models import Product, ProductVariant
 # suggested reasonable default for a single product image.
 _ALLOWED_IMAGE_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"]
 _MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+_MAX_PRODUCT_IMAGES = 10
+
+
+def _live_images(product):
+    return ProductImage.objects.filter(product=product, is_deleted=False).order_by(
+        "position", "id"
+    )
+
+
+def product_images_prefetch():
+    """Prefetch of a product's live gallery, for every list/detail queryset."""
+    return Prefetch(
+        "images",
+        queryset=ProductImage.objects.filter(is_deleted=False).order_by(
+            "position", "id"
+        ),
+    )
+
+
+def _cover_name(product):
+    return product.image.name if product.image else ""
+
+
+def _adopt_legacy_cover(product):
+    """A cover with no gallery row becomes position 0 (same file, no copy)."""
+    name = _cover_name(product)
+    if name and not _live_images(product).exists():
+        ProductImage.objects.create(product=product, file=name, position=0)
+
+
+def _add_images(product, files, start):
+    for offset, file in enumerate(files):
+        ProductImage.objects.create(product=product, file=file, position=start + offset)
+
+
+def _sync_cover(product, excluded_ids=()):
+    """Point Product.image at the first gallery file (no second write)."""
+    first = _live_images(product).exclude(pk__in=excluded_ids).first()
+    name = first.file.name if first else ""
+    if _cover_name(product) != name:
+        product.image = name
+        product.save(update_fields=["image", "updated_at"])
 
 
 class _FormSafeBooleanField(serializers.BooleanField):
@@ -101,6 +145,19 @@ class ProductSerializer(serializers.ModelSerializer):
         source="business.is_featured_effective", read_only=True
     )
     is_active = _FormSafeBooleanField(required=False)
+    # IM2: write-only inputs. The read shape of `images` is built in
+    # to_representation().
+    images = serializers.ListField(
+        child=serializers.ImageField(),
+        required=False,
+        write_only=True,
+        max_length=_MAX_PRODUCT_IMAGES,
+    )
+    remove_image_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        required=False,
+        write_only=True,
+    )
 
     class Meta:
         model = Product
@@ -114,6 +171,8 @@ class ProductSerializer(serializers.ModelSerializer):
             "price",
             "currency",
             "image",
+            "images",
+            "remove_image_ids",
             "is_active",
             "variants",
             "created_at",
@@ -152,6 +211,123 @@ class ProductSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(list(exc.messages))
 
         return value
+
+    def validate_images(self, value):
+        for file in value:
+            self.validate_image(file)
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        new_files = attrs.get("images") or []
+        remove_ids = set(attrs.get("remove_image_ids") or [])
+        instance = self.instance
+
+        rows = list(_live_images(instance)) if instance is not None else []
+        live_ids = {row.id for row in rows}
+        if remove_ids - live_ids:
+            raise serializers.ValidationError(
+                {"remove_image_ids": ["Unknown image id for this product."]}
+            )
+
+        if not new_files:
+            return attrs
+
+        old_cover = _cover_name(instance) if instance is not None else ""
+        if rows:
+            total = len(live_ids - remove_ids)
+        else:
+            total = 1 if old_cover else 0
+        if "image" in attrs:
+            cover = next(
+                (row for row in rows if row.file.name == old_cover),
+                rows[0] if rows else None,
+            )
+            replaces_row = cover is not None and cover.id not in remove_ids
+            if replaces_row or (not rows and old_cover):
+                total -= 1
+            if attrs["image"]:
+                total += 1
+        if total + len(new_files) > _MAX_PRODUCT_IMAGES:
+            raise serializers.ValidationError(
+                {
+                    "images": [
+                        f"A product can have at most {_MAX_PRODUCT_IMAGES} images."
+                    ]
+                }
+            )
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        new_files = validated_data.pop("images", [])
+        validated_data.pop("remove_image_ids", None)
+        product = super().create(validated_data)
+        _adopt_legacy_cover(product)
+        _add_images(product, new_files, start=1 if product.image else 0)
+        if new_files:
+            _sync_cover(product)
+        return product
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        new_files = validated_data.pop("images", [])
+        remove_ids = set(validated_data.pop("remove_image_ids", []))
+        replaces_cover = "image" in validated_data
+        if not (new_files or remove_ids or replaces_cover):
+            return super().update(instance, validated_data)
+
+        # Serialises parallel gallery edits so positions cannot collide.
+        Product.objects.select_for_update().get(pk=instance.pk)
+        _adopt_legacy_cover(instance)
+        old_cover = _cover_name(instance)
+        product = super().update(instance, validated_data)
+
+        rows = list(_live_images(product))
+        next_position = max((row.position for row in rows), default=-1) + 1
+
+        if replaces_cover:
+            cover = next(
+                (row for row in rows if row.file.name == old_cover),
+                rows[0] if rows else None,
+            )
+            position = cover.position if cover else 0
+            if cover is not None:
+                remove_ids.discard(cover.id)
+                cover.delete()
+            if product.image:
+                ProductImage.objects.create(
+                    product=product, file=product.image.name, position=position
+                )
+                next_position = max(next_position, position + 1)
+
+        _add_images(product, new_files, start=next_position)
+        # Move the cover first, delete afterwards: a removed file is then no
+        # longer referenced by Product.image when its row is deleted.
+        _sync_cover(product, excluded_ids=remove_ids)
+        for row in _live_images(product).filter(pk__in=remove_ids):
+            row.delete()
+
+        product._prefetched_objects_cache = {}
+        return product
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        rows = sorted(
+            (row for row in instance.images.all() if not row.is_deleted),
+            key=lambda row: (row.position, row.id),
+        )
+        images = []
+        for row in rows:
+            url = row.file.url
+            if request is not None:
+                url = request.build_absolute_uri(url)
+            images.append({"id": row.id, "url": url, "position": row.position})
+        data["images"] = images
+        if images:
+            data["image"] = images[0]["url"]
+        return data
 
 
 class ProductVariantWriteSerializer(serializers.ModelSerializer):

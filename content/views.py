@@ -7,6 +7,7 @@ from content.serializers import (
     PostSerializer,
     ReelPublicSerializer,
     ReelSerializer,
+    post_images_prefetch,
 )
 from content.tasks import transcode_reel
 from core.pagination import StandardCursorPagination
@@ -21,7 +22,7 @@ def _get_post_or_404(pk, hide_locked=False):
     per the P-038 rule, so the error envelope's code is NOT_FOUND, not
     the generic ERROR fallback.
     """
-    queryset = Post.objects.filter(pk=pk)
+    queryset = Post.objects.filter(pk=pk).prefetch_related(post_images_prefetch())
     if hide_locked:
         queryset = exclude_locked_businesses(queryset)
     post = queryset.first()
@@ -59,7 +60,9 @@ class PostListCreateView(generics.ListCreateAPIView):
         business = getattr(self.request.user, "business_profile", None)
         if business is None:
             return Post.objects.none()
-        return Post.objects.filter(business=business)
+        return Post.objects.filter(business=business).prefetch_related(
+            post_images_prefetch()
+        )
 
     def perform_create(self, serializer):
         business = getattr(self.request.user, "business_profile", None)
@@ -135,7 +138,9 @@ class PostPublicListView(generics.ListAPIView):
     pagination_class = StandardCursorPagination
 
     def get_queryset(self):
-        queryset = Post.published_objects.select_related("business")
+        queryset = Post.published_objects.select_related("business").prefetch_related(
+            post_images_prefetch()
+        )
         queryset = exclude_locked_businesses(queryset)
         business_id = self.request.query_params.get("business_id")
         if business_id is not None:
