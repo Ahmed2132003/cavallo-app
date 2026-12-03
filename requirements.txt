@@ -67,5 +67,6 @@ flake8==7.*
 
 # Part P-106: production WSGI server for the HTTP side (Nginx -> web service).
 # WebSocket traffic stays on daphne (asgi service); Gunicorn cannot serve it.
-gunicorn==23.0.*# SD2: demo media generation (seed_demo --media) needs Pillow.
+gunicorn==23.0.*
+# SD2: demo media generation (seed_demo --media) needs Pillow.
 Pillow==12.*
