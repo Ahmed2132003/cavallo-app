@@ -198,3 +198,48 @@ class ProductVariant(TimestampedModel):
 
     def __str__(self):
         return f"{self.name}: {self.value}"
+
+
+class ProductImage(TimestampedModel, SoftDeleteModel):
+    """One image of a Product gallery (Part IM1).
+
+    `Product.image` stays as the legacy cover and is still written.
+    Positions start at 0, and (product, position) is unique among live
+    rows. The constraint is conditional on is_deleted=False so a
+    soft-deleted image frees its position.
+
+    Soft delete behaves like the parent: delete() is soft and purges the
+    file (monetization.storage_signals). Soft-deleting the Product
+    soft-deletes its images too (monetization.storage_usage
+    .soft_delete_child_rows).
+
+    `business_id` is a read-only property taken from the parent so the
+    storage ledger can attribute the bytes to the right business.
+    """
+
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="images",
+    )
+    file = models.FileField(upload_to="products/")
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        verbose_name = "Product Image"
+        verbose_name_plural = "Product Images"
+        ordering = ["position", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product", "position"],
+                condition=models.Q(is_deleted=False),
+                name="productimage_unique_position",
+            ),
+        ]
+
+    @property
+    def business_id(self):
+        return self.product.business_id
+
+    def __str__(self):
+        return f"ProductImage({self.pk}) product={self.product_id} pos={self.position}"

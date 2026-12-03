@@ -1,6 +1,16 @@
 from django.contrib import admin
 
-from .models import Product, ProductVariant
+from .models import Product, ProductImage, ProductVariant
+
+
+class ProductImageInline(admin.TabularInline):
+    """Gallery images of a Product (IM1). Removing a row in the admin is a
+    soft delete, which also frees its storage bytes."""
+
+    model = ProductImage
+    extra = 0
+    fields = ("file", "position")
+    ordering = ("position", "id")
 
 
 class ProductVariantInline(admin.TabularInline):
@@ -33,7 +43,7 @@ class ProductAdmin(admin.ModelAdmin):
     # pattern categories/admin.py already established for Category.parent.
     autocomplete_fields = ("business", "category")
     readonly_fields = ("created_at", "updated_at")
-    inlines = [ProductVariantInline]
+    inlines = [ProductVariantInline, ProductImageInline]
 
 
 @admin.register(ProductVariant)

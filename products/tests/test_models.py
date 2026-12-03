@@ -1,11 +1,12 @@
 import pytest
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
 
 from accounts.models import User
 from businesses.models import BusinessProfile
 from categories.models import Category
-from products.models import Product, ProductVariant
+from products.models import Product, ProductImage, ProductVariant
 
 pytestmark = pytest.mark.django_db
 
@@ -134,3 +135,69 @@ class TestProductForeignKeyIntegrity:
         with pytest.raises(ProtectedError):
             category.delete()  # Category has no soft delete (P-025) -
             # its own .delete() IS the real, hard delete.
+
+
+class TestProductImageModel:
+    """IM1. File names are plain strings: no upload is needed here."""
+
+    def test_str_and_business_id_property(self):
+        product = _make_product()
+        image = ProductImage.objects.create(
+            product=product, file="products/a.png", position=2
+        )
+        assert str(image) == f"ProductImage({image.pk}) product={product.pk} pos=2"
+        assert image.business_id == product.business_id
+
+    def test_images_are_ordered_by_position_then_id(self):
+        product = _make_product()
+        ProductImage.objects.create(product=product, file="products/b.png", position=1)
+        ProductImage.objects.create(product=product, file="products/a.png", position=0)
+        assert [i.position for i in product.images.all()] == [0, 1]
+
+    def test_position_is_unique_per_product(self):
+        product = _make_product()
+        ProductImage.objects.create(product=product, file="products/a.png", position=0)
+        with pytest.raises(IntegrityError):
+            with transaction.atomic():
+                ProductImage.objects.create(
+                    product=product, file="products/b.png", position=0
+                )
+
+    def test_same_position_is_allowed_on_another_product(self):
+        business = _make_business("im1-pos@example.com")
+        p1 = _make_product(business=business)
+        p2 = _make_product(business=business)
+        ProductImage.objects.create(product=p1, file="products/a.png", position=0)
+        ProductImage.objects.create(product=p2, file="products/b.png", position=0)
+        assert ProductImage.objects.filter(position=0).count() == 2
+
+    def test_soft_delete_hides_the_row_and_frees_the_position(self):
+        product = _make_product()
+        image = ProductImage.objects.create(
+            product=product, file="products/a.png", position=0
+        )
+        image.delete()
+
+        assert not ProductImage.objects.filter(pk=image.pk).exists()
+        assert ProductImage.all_objects.get(pk=image.pk).is_deleted is True
+        ProductImage.objects.create(product=product, file="products/b.png", position=0)
+        assert product.images.count() == 1
+
+    def test_soft_deleting_the_product_soft_deletes_its_images(self):
+        product = _make_product()
+        ProductImage.objects.create(product=product, file="products/a.png", position=0)
+        ProductImage.objects.create(product=product, file="products/b.png", position=1)
+
+        product.delete()
+
+        rows = ProductImage.all_objects.filter(product=product)
+        assert rows.count() == 2
+        assert all(row.is_deleted for row in rows)
+
+    def test_hard_deleting_the_product_removes_its_images(self):
+        product = _make_product()
+        ProductImage.objects.create(product=product, file="products/a.png", position=0)
+
+        product.hard_delete()
+
+        assert ProductImage.all_objects.count() == 0
