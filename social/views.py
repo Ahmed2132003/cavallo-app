@@ -323,8 +323,34 @@ class SaveListView(ListAPIView):
     pagination_class = StandardCursorPagination
 
     def get_queryset(self):
-        return Save.objects.filter(user=self.request.user).select_related(
-            "content_type"
+        # Part IM3B2: SaveSerializer's preview now carries `images` for Post
+        # and Product. Prefetch the saved targets together with their gallery
+        # so that costs no query per row. The per-type querysets use
+        # `_base_manager`, exactly what GenericForeignKey itself uses, so
+        # soft-deleted or unpublished targets still resolve as before. A type
+        # without a queryset here (Reel) falls back to the default prefetch.
+        # Local imports: the module import block is not in the context.
+        from django.contrib.contenttypes.prefetch import GenericPrefetch
+
+        from content.models import Post
+        from content.serializers import post_images_prefetch
+        from products.models import Product
+        from products.serializers import product_images_prefetch
+
+        return (
+            Save.objects.filter(user=self.request.user)
+            .select_related("content_type")
+            .prefetch_related(
+                GenericPrefetch(
+                    "content_object",
+                    [
+                        Post._base_manager.prefetch_related(post_images_prefetch()),
+                        Product._base_manager.prefetch_related(
+                            product_images_prefetch()
+                        ),
+                    ],
+                )
+            )
         )
 
 
