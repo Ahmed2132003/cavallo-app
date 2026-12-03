@@ -3,13 +3,15 @@ SD1 - seed_demo: deterministic, namespaced demo traders and customers.
 
     python manage.py seed_demo [--reset] [--traders 100] [--customers 100]
                                [--verify] [--password-file PATH]
-                               [--media]
+                               [--media] [--engagement]
 
 Scope: users, BusinessProfile / CustomerProfile and the Free plan. With
 --media each trader also gets a product, a post and a reel
 (accounts/demo_media.py, SD2). SD3 adds the follow graph: every customer
 and every trader follows every demo trader (never itself), created through
 social.services.follow_business so counters and notifications stay real.
+SD4: --engagement (needs --media) adds likes, comments, saves, shares and
+views; the formulas are documented in accounts/demo_engagement.py.
 
 * Namespace: usernames demo_t001.. / demo_c001.., emails
   <username>@demo.cavallo.test. Only rows matching BOTH are ever reset.
@@ -41,7 +43,7 @@ from django.db import transaction
 from django.db.models import Count
 from django.db.models.functions import Lower
 
-from accounts import demo_media
+from accounts import demo_engagement, demo_media
 from businesses.models import BusinessProfile, CustomerProfile
 from categories.models import Category
 from core.countries import COUNTRIES_BY_ISO2, normalize_iso2
@@ -342,6 +344,11 @@ class Command(BaseCommand):
             "--media", action="store_true", help="Also seed trader media and content."
         )
         parser.add_argument(
+            "--engagement",
+            action="store_true",
+            help="Also seed likes, comments, saves, shares and views (needs --media).",
+        )
+        parser.add_argument(
             "--password-file",
             default="",
             help=f"Where the demo password is saved (default <BASE_DIR>/{DEFAULT_PASSWORD_FILE}).",
@@ -353,6 +360,8 @@ class Command(BaseCommand):
                 f"seed_demo refuses to run on {settings.SETTINGS_MODULE}."
             )
         traders, customers = options["traders"], options["customers"]
+        if options["engagement"] and not options["media"]:
+            raise CommandError("--engagement requires --media.")
         if options["media"] and traders > 0:
             demo_media.preflight()
         if traders < 0 or customers < 0:
@@ -373,6 +382,8 @@ class Command(BaseCommand):
 
         with transaction.atomic():
             if options["reset"]:
+                # View events PROTECT demo businesses/products: delete first.
+                demo_engagement.reset_engagement()
                 self.stdout.write(f"Reset: removed {reset_demo()} demo users.")
             for i in range(1, traders + 1):
                 self._seed_trader(i, hashed, is_new, categories)
@@ -404,10 +415,19 @@ class Command(BaseCommand):
             for name, count in follower_counts(traders):
                 self.stdout.write(f"{name}: {count} followers")
 
+        if options["engagement"]:
+            results = demo_engagement.seed_engagement(traders, customers)
+            for action, (created, existing) in results.items():
+                self.stdout.write(
+                    f"Engagement {action}: created {created}, already present {existing}."
+                )
+
         if options["verify"]:
             problems = verify_demo(traders, customers)
             if options["media"]:
                 problems += demo_media.verify_media(trader_names)
+            if options["engagement"]:
+                problems += demo_engagement.verify_engagement(traders, customers)
             if problems:
                 shown = "\n".join(problems[:20])
                 raise CommandError(f"Verification failed ({len(problems)} problems):\n{shown}")

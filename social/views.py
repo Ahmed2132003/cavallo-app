@@ -175,16 +175,12 @@ class LikeToggleView(APIView):
             raise ValidationError(
                 {"detail": "Both 'content_type' and 'object_id' are required."}
             )
-        content_type, obj = _resolve_like_target(content_type_str, object_id)
+        _content_type, obj = _resolve_like_target(content_type_str, object_id)
 
-        with transaction.atomic():
-            _like, created = Like.objects.get_or_create(
-                user=request.user, content_type=content_type, object_id=obj.pk
-            )
-            if created:
-                obj.__class__.objects.filter(pk=obj.pk).update(
-                    likes_count=F("likes_count") + 1
-                )
+        # SD4: shared with seed_demo (get_or_create + atomic counter).
+        from social.services import like_object
+
+        like_object(request.user, obj)
 
         return Response({"liked": True})
 
@@ -389,40 +385,15 @@ class CommentCreateView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        content_type, model, obj = _resolve_comment_target(
+        _content_type, _model, obj = _resolve_comment_target(
             data["content_type"], data["object_id"]
         )
 
-        with transaction.atomic():
-            comment = Comment.objects.create(
-                user=request.user,
-                content_type=content_type,
-                object_id=obj.pk,
-                text=data["text"],
-            )
-            model.objects.filter(pk=obj.pk).update(
-                comments_count=F("comments_count") + 1
-            )
+        # SD4: the create path (insert, counter, P-079 owner notification)
+        # lives in the service so seed_demo shares it.
+        from social.services import add_comment
 
-        # Part P-079: notify the content's owner (never for a comment on
-        # your own content). Runs after the transaction.atomic() block
-        # has committed; a failure here never affects the 201.
-        try:
-            owner_id = obj.business.user_id
-        except Exception:
-            owner_id = None
-        if owner_id is not None and owner_id != request.user.id:
-            enqueue_notification(
-                recipient_id=owner_id,
-                notification_type="comment_on_content",
-                title="New comment",
-                body=data["text"][:100],
-                deep_link_type={"post": "post_detail", "reel": "reel_detail"}[
-                    data["content_type"]
-                ],
-                target_id=obj.pk,
-                params={"text": data["text"][:100]},
-            )
+        comment = add_comment(request.user, obj, data["text"])
 
         return Response(
             CommentSerializer(comment, context={"request": request}).data,
@@ -563,16 +534,13 @@ class ShareCreateView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        content_type, model, obj = _resolve_share_target(
+        _content_type, _model, obj = _resolve_share_target(
             data["content_type"], data["object_id"]
         )
 
-        with transaction.atomic():
-            Share.objects.create(
-                user=request.user,
-                content_type=content_type,
-                object_id=obj.pk,
-            )
-            model.objects.filter(pk=obj.pk).update(shares_count=F("shares_count") + 1)
+        # SD4: still non-idempotent; the create path is shared with seed_demo.
+        from social.services import share_object
+
+        share_object(request.user, obj)
 
         return Response({"shared": True}, status=201)

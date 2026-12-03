@@ -12,11 +12,12 @@ logic. Same seam pattern as P-038 consuming P-037's services.
 """
 
 from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
 
-from .models import Comment, Follow
+from .models import Comment, Follow, Like, Share
 
 # PLACEHOLDER pending real-world tuning: the number of reports at which
 # a Comment is auto-hidden. Deliberately a module-level constant (read
@@ -129,3 +130,90 @@ def follow_business(user, business) -> bool:
 
     invalidate_home_feed_cache(user.id)
     return created
+
+
+def like_object(user, obj) -> bool:
+    """
+    Make `user` like `obj` (a Post or Reel). Idempotent.
+
+    The create path of LikeToggleView.post (P-053), moved here unchanged so
+    the API and seed_demo (SD4) share it: get_or_create plus an atomic F()
+    increment of `likes_count`, only for a genuinely new row.
+
+    The caller validates that `obj` is a likeable type. Returns True ONLY
+    if this call created the Like row.
+    """
+    content_type = ContentType.objects.get_for_model(obj.__class__)
+    with transaction.atomic():
+        _like, created = Like.objects.get_or_create(
+            user=user, content_type=content_type, object_id=obj.pk
+        )
+        if created:
+            obj.__class__.objects.filter(pk=obj.pk).update(
+                likes_count=F("likes_count") + 1
+            )
+    return created
+
+
+def add_comment(user, obj, text) -> Comment:
+    """
+    Create a comment by `user` on `obj` (a published Post or Reel).
+
+    The create path of CommentCreateView.post (P-055, P-079), moved here
+    unchanged: insert plus atomic `comments_count` increment in one
+    transaction, then a "comment_on_content" notification to the content
+    owner (never for a comment on your own content).
+
+    The caller validates the target and the text. NOT idempotent.
+    """
+    from notifications.tasks import enqueue_notification
+
+    model = obj.__class__
+    content_type = ContentType.objects.get_for_model(model)
+    with transaction.atomic():
+        comment = Comment.objects.create(
+            user=user,
+            content_type=content_type,
+            object_id=obj.pk,
+            text=text,
+        )
+        model.objects.filter(pk=obj.pk).update(
+            comments_count=F("comments_count") + 1
+        )
+
+    try:
+        owner_id = obj.business.user_id
+    except Exception:
+        owner_id = None
+    if owner_id is not None and owner_id != user.id:
+        enqueue_notification(
+            recipient_id=owner_id,
+            notification_type="comment_on_content",
+            title="New comment",
+            body=text[:100],
+            deep_link_type={"post": "post_detail", "reel": "reel_detail"}[
+                content_type.model
+            ],
+            target_id=obj.pk,
+            params={"text": text[:100]},
+        )
+    return comment
+
+
+def share_object(user, obj) -> Share:
+    """
+    Record one share of `obj` (a published Post or Reel) by `user`.
+
+    The create path of ShareCreateView.post (P-056), moved here unchanged.
+    DELIBERATELY NON-IDEMPOTENT: every call creates a new Share row and
+    increments `shares_count` by exactly 1, atomically.
+    """
+    content_type = ContentType.objects.get_for_model(obj.__class__)
+    with transaction.atomic():
+        share = Share.objects.create(
+            user=user, content_type=content_type, object_id=obj.pk
+        )
+        obj.__class__.objects.filter(pk=obj.pk).update(
+            shares_count=F("shares_count") + 1
+        )
+    return share
