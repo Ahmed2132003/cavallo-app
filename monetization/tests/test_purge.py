@@ -14,7 +14,7 @@ from django.utils import timezone
 
 from businesses.models import BusinessProfile
 from categories.models import Category
-from content.models import Post, Reel
+from content.models import Post, PostImage, Reel
 from core.storage_backends import MediaStorage
 from moderation.models import ModerationQueue
 from monetization import purge
@@ -25,7 +25,8 @@ from monetization.tasks import purge_expired_free_trials
 from monetization.tests.test_lifecycle import _buy, _checkout, _sub
 from payments.models import Subscription as Payment
 from payments.tests.factories import make_business, make_storage_plan
-from products.models import Product, ProductVariant
+from monetization.tests.helpers import give_subscription
+from products.models import Product, ProductImage, ProductVariant
 from social.models import Comment, Follow, Like, Save, Share
 from stories.models import Story, StoryView
 
@@ -116,6 +117,123 @@ def _ended(business, plan, paid=False, **overrides):
 
 def _count(business, model):
     return model._base_manager.filter(business=business).count()
+
+
+# --- IM1: gallery images (ProductImage / PostImage) -----------------------
+
+
+def _gallery_business():
+    from django.contrib.auth import get_user_model
+
+    from businesses.services import create_business_profile
+
+    user = get_user_model().objects.create_user(
+        username="im1-purge@example.com",
+        email="im1-purge@example.com",
+        password="testpass123",
+        account_type="business",
+    )
+    return create_business_profile(
+        user=user,
+        business_name="IM1 Purge",
+        business_type="trader",
+        country="EG",
+        city="Ismailia",
+    )
+
+
+def _gallery_content(business):
+    """Product (cover + gallery 0 sharing the cover file, gallery 1) and a
+    Post with one gallery image. 3 distinct files of 5 bytes, 4 ledger rows."""
+    product = Product._base_manager.create(
+        business=business,
+        category=_category(),
+        name="p",
+        price=1,
+        currency="EGP",
+        image=_file("cover.jpg"),
+    )
+    ProductImage.objects.create(product=product, file=product.image.name, position=0)
+    ProductImage.objects.create(product=product, file=_file("g1.jpg"), position=1)
+    post = Post._base_manager.create(business=business, caption="c")
+    PostImage.objects.create(post=post, file=_file("pg.jpg"), position=0)
+    return set(
+        StoredFile.objects.filter(business=business).values_list("file_name", flat=True)
+    )
+
+
+def _end(business):
+    """Put the business in a purgeable state; returns a safely late `now`."""
+    give_subscription(business, Subscription.STATUS_LOCKED, trial_days=-3)
+    Subscription.objects.filter(business=business).update(
+        purge_at=timezone.now() - timedelta(hours=1)
+    )
+    return timezone.now() + timedelta(days=400)
+
+
+def test_purge_deletes_gallery_rows_files_and_ledger(
+    django_capture_on_commit_callbacks,
+):
+    business = _gallery_business()
+    names = _gallery_content(business)
+    later = _end(business)
+    assert len(names) == 3
+    assert get_used_bytes(business) == 15  # the shared cover file counts once
+
+    with django_capture_on_commit_callbacks(execute=True):
+        report = purge.purge_business_content(business, now=later)
+
+    assert report.purged
+    assert report.counts["products.ProductImage"] == 2
+    assert report.counts["content.PostImage"] == 1
+    assert ProductImage._base_manager.count() == 0
+    assert PostImage._base_manager.count() == 0
+    assert _count(business, Product) == 0
+    assert _count(business, Post) == 0
+    assert not StoredFile.objects.filter(business=business).exists()
+    assert get_used_bytes(business) == 0
+    assert not PendingFileDeletion.objects.filter(business_id=business.pk).exists()
+    for name in names:
+        assert not default_storage.exists(name)
+
+
+def test_dry_run_reports_gallery_rows_and_deletes_nothing():
+    business = _gallery_business()
+    names = _gallery_content(business)
+    later = _end(business)
+
+    report = purge.purge_business_content(business, dry_run=True, now=later)
+
+    assert not report.purged
+    assert not report.skipped_reason
+    assert report.files == 3
+    assert report.bytes == 15
+    assert report.counts["products.ProductImage"] == 2
+    assert report.counts["content.PostImage"] == 1
+    assert ProductImage._base_manager.count() == 2
+    assert PostImage._base_manager.count() == 1
+    assert StoredFile.objects.filter(business=business).count() == 4
+    for name in names:
+        assert default_storage.exists(name)
+
+
+def test_purge_queues_gallery_files_for_deletion(django_capture_on_commit_callbacks):
+    business = _gallery_business()
+    names = _gallery_content(business)
+    later = _end(business)
+
+    with django_capture_on_commit_callbacks(execute=False):
+        report = purge.purge_business_content(business, now=later)
+
+    assert report.purged
+    queued = set(
+        PendingFileDeletion.objects.filter(business_id=business.pk).values_list(
+            "file_name", flat=True
+        )
+    )
+    assert queued == names
+    for name in names:
+        assert default_storage.exists(name)  # removed only after commit
 
 
 def _setup(paid=False, **overrides):
