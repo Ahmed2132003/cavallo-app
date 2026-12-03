@@ -333,7 +333,10 @@ def verify_follow_graph(traders, customers):
 
 
 class Command(BaseCommand):
-    help = "Create deterministic demo traders and customers (dev/test only)."
+    help = (
+        "Create deterministic demo traders, customers, content, engagement, "
+        "chats and orders (dev/test only)."
+    )
 
     def add_arguments(self, parser):
         parser.add_argument("--reset", action="store_true", help="Delete demo rows first.")
@@ -349,6 +352,11 @@ class Command(BaseCommand):
             help="Also seed likes, comments, saves, shares and views (needs --media).",
         )
         parser.add_argument(
+            "--commerce",
+            action="store_true",
+            help="Also seed chats and orders between traders and customers (needs --media).",
+        )
+        parser.add_argument(
             "--password-file",
             default="",
             help=f"Where the demo password is saved (default <BASE_DIR>/{DEFAULT_PASSWORD_FILE}).",
@@ -359,9 +367,13 @@ class Command(BaseCommand):
             raise CommandError(
                 f"seed_demo refuses to run on {settings.SETTINGS_MODULE}."
             )
+        from accounts import demo_commerce
+
         traders, customers = options["traders"], options["customers"]
         if options["engagement"] and not options["media"]:
             raise CommandError("--engagement requires --media.")
+        if options["commerce"] and not options["media"]:
+            raise CommandError("--commerce requires --media.")
         if options["media"] and traders > 0:
             demo_media.preflight()
         if traders < 0 or customers < 0:
@@ -382,6 +394,8 @@ class Command(BaseCommand):
 
         with transaction.atomic():
             if options["reset"]:
+                # Orders PROTECT demo customers/products/messages: delete first.
+                demo_commerce.reset_commerce()
                 # View events PROTECT demo businesses/products: delete first.
                 demo_engagement.reset_engagement()
                 self.stdout.write(f"Reset: removed {reset_demo()} demo users.")
@@ -422,12 +436,21 @@ class Command(BaseCommand):
                     f"Engagement {action}: created {created}, already present {existing}."
                 )
 
+        if options["commerce"]:
+            commerce_results = demo_commerce.seed_commerce(traders, customers)
+            for name, (created, existing) in commerce_results.items():
+                self.stdout.write(
+                    f"Commerce {name}: created {created}, already present {existing}."
+                )
+
         if options["verify"]:
             problems = verify_demo(traders, customers)
             if options["media"]:
                 problems += demo_media.verify_media(trader_names)
             if options["engagement"]:
                 problems += demo_engagement.verify_engagement(traders, customers)
+            if options["commerce"]:
+                problems += demo_commerce.verify_commerce(traders, customers)
             if problems:
                 shown = "\n".join(problems[:20])
                 raise CommandError(f"Verification failed ({len(problems)} problems):\n{shown}")
