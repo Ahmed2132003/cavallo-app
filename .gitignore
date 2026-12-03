@@ -32,3 +32,4 @@ media/
 htmlcov/
 .pytest_cache/
 celerybeat-schedule
+handoff/

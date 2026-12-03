@@ -38,6 +38,18 @@ from search.services import SearchFilters, get_search_results
 pytestmark = pytest.mark.django_db
 
 
+@pytest.fixture(autouse=True)
+def _fixed_feed_settings(settings):
+    """Same isolation as feed/tests/conftest.py. These tests build content at
+    2026-01-01 timestamps, so with the production default (followed content
+    counts as "new" only for 7 days) it is already "old" and a followed
+    business drops to the last tier. FEED_WRAP_AROUND defaults to True, so
+    paging to the end never terminates. Pin both: no freshness window, no
+    wrap-around."""
+    settings.FEED_FOLLOWING_FRESH_DAYS = None
+    settings.FEED_WRAP_AROUND = False
+
+
 def _plan():
     return Plan.objects.create(
         name="Featured 30",

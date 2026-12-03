@@ -1,0 +1,119 @@
+{
+ "protocol": "MT-3T v1 (reused)",
+ "parts": [
+  {
+   "id": "CV00B",
+   "title": "Install the 3-tool system in cavallo-app (manual)",
+   "phase": 1,
+   "deps": []
+  },
+  {
+   "id": "CT1",
+   "title": "Countries list API + country validation (Arab world)",
+   "phase": 1,
+   "deps": [
+    "CV00B"
+   ]
+  },
+  {
+   "id": "IM1",
+   "title": "Multi-image models: ProductImage and PostImage",
+   "phase": 1,
+   "deps": [
+    "CV00B"
+   ]
+  },
+  {
+   "id": "IM2",
+   "title": "Product multi-image API",
+   "phase": 1,
+   "deps": [
+    "IM1"
+   ]
+  },
+  {
+   "id": "IM3",
+   "title": "Post multi-image API + previews everywhere",
+   "phase": 1,
+   "deps": [
+    "IM2"
+   ]
+  },
+  {
+   "id": "CN1",
+   "title": "Comments: author name in every response (audit + tests)",
+   "phase": 1,
+   "deps": [
+    "CV00B"
+   ]
+  },
+  {
+   "id": "SD1",
+   "title": "seed_demo: command skeleton + 100 traders + 100 customers",
+   "phase": 1,
+   "deps": [
+    "CT1",
+    "IM3",
+    "CN1"
+   ]
+  },
+  {
+   "id": "SD2",
+   "title": "seed_demo: media, one product (3 images), one post (same 3), one reel per trader",
+   "phase": 1,
+   "deps": [
+    "SD1"
+   ]
+  },
+  {
+   "id": "SD3",
+   "title": "seed_demo: follow graph (everyone follows all traders)",
+   "phase": 1,
+   "deps": [
+    "SD1"
+   ]
+  },
+  {
+   "id": "SD4",
+   "title": "seed_demo: likes, comments, saves, shares, views, interests",
+   "phase": 1,
+   "deps": [
+    "SD2",
+    "SD3"
+   ]
+  },
+  {
+   "id": "SD5",
+   "title": "seed_demo: chats and orders between traders and customers",
+   "phase": 1,
+   "deps": [
+    "SD4"
+   ]
+  },
+  {
+   "id": "SD6",
+   "title": "Analytics verification: expected vs computed",
+   "phase": 1,
+   "deps": [
+    "SD5"
+   ]
+  },
+  {
+   "id": "SD7",
+   "title": "Feed, search and discover verification + featured traders",
+   "phase": 1,
+   "deps": [
+    "SD5"
+   ]
+  },
+  {
+   "id": "SD8",
+   "title": "Demo QA guide + one-command run",
+   "phase": 1,
+   "deps": [
+    "SD6",
+    "SD7"
+   ]
+  }
+ ]
+}
