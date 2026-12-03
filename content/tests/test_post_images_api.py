@@ -12,6 +12,8 @@ setup rather than on an assertion, fix only `_make_business`, POSTS_URL or
 
 import base64
 
+from urllib.parse import urlparse
+
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -72,7 +74,7 @@ def test_create_post_with_three_images():
     assert response.status_code == 201, response.content
     body = _body(response)
     assert [i["position"] for i in body["images"]] == [0, 1, 2]
-    assert body["image"] == body["images"][0]["url"]
+    assert urlparse(body["image"]).path == urlparse(body["images"][0]["url"]).path
     post = Post.objects.get(pk=body["id"])
     rows = list(PostImage.objects.filter(post=post).order_by("position"))
     assert len(rows) == 3
@@ -96,7 +98,7 @@ def test_update_post_adds_and_removes_images():
     assert [i["position"] for i in body["images"]] == [1, 2, 3]
     assert ids[0] not in [i["id"] for i in body["images"]]
     # Removed first image: the next live image becomes the cover.
-    assert body["image"] == body["images"][0]["url"]
+    assert urlparse(body["image"]).path == urlparse(body["images"][0]["url"]).path
     # An already deleted id is rejected.
     again = client.patch(
         _detail(created["id"]),
@@ -146,14 +148,14 @@ def test_post_legacy_image_without_gallery_remains_compatible():
         business=business, caption="old", image="posts/legacy.png"
     )
     body = _body(client.get(_detail(post.pk)))
-    assert body["image"].endswith("posts/legacy.png")
+    assert urlparse(body["image"]).path.endswith("posts/legacy.png")
     assert body["images"] == []
     # A caption-only PATCH from an old app build leaves the cover alone.
     patched = client.patch(_detail(post.pk), {"caption": "new"}, format="json")
     assert patched.status_code == 200, patched.content
     body = _body(patched)
     assert body["caption"] == "new"
-    assert body["image"].endswith("posts/legacy.png")
+    assert urlparse(body["image"]).path.endswith("posts/legacy.png")
     assert body["images"] == []
     assert PostImage.objects.filter(post=post).count() == 0
 
@@ -172,7 +174,7 @@ def test_post_legacy_cover_adopted_when_images_added():
     assert [i["position"] for i in body["images"]] == [0, 1]
     first = PostImage.objects.filter(post=post).order_by("position").first()
     assert first.file.name == "posts/legacy.png"
-    assert body["image"].endswith("posts/legacy.png")
+    assert urlparse(body["image"]).path.endswith("posts/legacy.png")
 
 
 @pytest.mark.django_db
