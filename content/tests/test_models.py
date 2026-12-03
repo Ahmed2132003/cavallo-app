@@ -1,9 +1,10 @@
 from django.contrib.contenttypes.models import ContentType
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 
 from businesses.services import create_business_profile
-from content.models import Post, Reel
+from content.models import Post, PostImage, Reel
 from django.contrib.auth import get_user_model
 from moderation.models import ModerationQueue
 
@@ -156,3 +157,80 @@ class TestReelModel(TestCase):
         reel = self._make_reel(caption=long_caption)
         preview = reel.get_moderation_preview()
         self.assertEqual(len(preview["preview_text"]), 200)
+
+
+class TestPostImageModel(TestCase):
+    """IM1. File names are plain strings: no upload is needed here."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username="postimage-test@example.com",
+            email="postimage-test@example.com",
+            password="testpass123",
+            account_type="business",
+        )
+        self.business = create_business_profile(
+            user=self.user,
+            business_name="PostImage Test Trader",
+            business_type="trader",
+            country="EG",
+            city="Ismailia",
+        )
+        self.post = Post.objects.create(business=self.business, caption="hi")
+
+    def _image(self, position, post=None, name=None):
+        return PostImage.objects.create(
+            post=post or self.post,
+            file=f"posts/{name or position}.png",
+            position=position,
+        )
+
+    def test_str_and_business_id_property(self):
+        image = self._image(3)
+        self.assertEqual(
+            str(image), f"PostImage({image.pk}) post={self.post.pk} pos=3"
+        )
+        self.assertEqual(image.business_id, self.business.pk)
+
+    def test_images_are_ordered_by_position_then_id(self):
+        self._image(1)
+        self._image(0)
+        self.assertEqual([i.position for i in self.post.images.all()], [0, 1])
+
+    def test_position_is_unique_per_post(self):
+        self._image(0)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                self._image(0, name="other")
+
+    def test_same_position_is_allowed_on_another_post(self):
+        other = Post.objects.create(business=self.business, caption="other")
+        self._image(0)
+        self._image(0, post=other)
+        self.assertEqual(PostImage.objects.filter(position=0).count(), 2)
+
+    def test_soft_delete_hides_the_row_and_frees_the_position(self):
+        image = self._image(0)
+        image.delete()
+
+        self.assertFalse(PostImage.objects.filter(pk=image.pk).exists())
+        self.assertTrue(PostImage.all_objects.get(pk=image.pk).is_deleted)
+        self._image(0, name="again")
+        self.assertEqual(self.post.images.count(), 1)
+
+    def test_soft_deleting_the_post_soft_deletes_its_images(self):
+        self._image(0)
+        self._image(1)
+
+        self.post.delete()
+
+        rows = PostImage.all_objects.filter(post=self.post)
+        self.assertEqual(rows.count(), 2)
+        self.assertTrue(all(row.is_deleted for row in rows))
+
+    def test_hard_deleting_the_post_removes_its_images(self):
+        self._image(0)
+
+        self.post.hard_delete()
+
+        self.assertEqual(PostImage.all_objects.count(), 0)

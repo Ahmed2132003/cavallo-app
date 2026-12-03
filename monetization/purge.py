@@ -26,7 +26,7 @@ from monetization.constants import PURGE_GRACE_DAYS
 from monetization.lifecycle import PAID_PURGE_GRACE_DAYS, drop_profile_cache
 from monetization.models import PendingFileDeletion, StoredFile, Subscription
 from monetization.notifications import notify_subscription_event
-from monetization.storage_usage import TRACKED_FIELDS, get_used_bytes
+from monetization.storage_usage import CHILD_PARENT_FIELDS, TRACKED_FIELDS, get_used_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +36,9 @@ ALLOWED_DELETES = frozenset(
     {
         "products.product",
         "products.productvariant",
+        "products.productimage",
         "content.post",
+        "content.postimage",
         "content.reel",
         "stories.story",
         "stories.storyview",
@@ -95,25 +97,38 @@ def _check_cascade(queryset):
         raise UnsafeCascade(f"Delete would cascade into: {sorted(unexpected)}")
 
 
+def _business_rows(label, model, business_id):
+    """Every row (soft-deleted included) of ``label`` owned by the business.
+
+    Gallery rows (IM1: ProductImage, PostImage) have no business column,
+    so they are resolved through their parent.
+    """
+    parent = CHILD_PARENT_FIELDS.get(label)
+    key = f"{parent}__business_id" if parent else "business_id"
+    # _base_manager: includes soft-deleted rows and deletes for real.
+    return model._base_manager.filter(**{key: business_id})
+
+
 def _targets(business_id):
     """[(label, queryset)] in deletion order: dependants first."""
     content = []
     for label in TRACKED_FIELDS:
         model = apps.get_model(label)
-        # _base_manager: includes soft-deleted rows and deletes for real.
         ids = list(
-            model._base_manager.filter(business_id=business_id).values_list(
-                "pk", flat=True
-            )
+            _business_rows(label, model, business_id).values_list("pk", flat=True)
         )
         content.append((label, model, ids))
+    # Gallery rows are deleted before their parent (stable sort).
+    content.sort(key=lambda item: item[0] not in CHILD_PARENT_FIELDS)
 
     queue = apps.get_model("moderation", "ModerationQueue")
     queue_links = [
         f for f in queue._meta.private_fields if isinstance(f, GenericForeignKey)
     ]
     targets = []
-    for _, model, ids in content:
+    for content_label, model, ids in content:
+        if content_label in CHILD_PARENT_FIELDS:
+            continue  # gallery rows have no interactions and are not moderated
         content_type = ContentType.objects.get_for_model(model)
         for label in INTERACTION_MODELS:
             qs = apps.get_model(label)._base_manager.filter(
@@ -138,7 +153,7 @@ def _file_names(business_id):
         )
     )
     for label, fields in TRACKED_FIELDS.items():
-        rows = apps.get_model(label)._base_manager.filter(business_id=business_id)
+        rows = _business_rows(label, apps.get_model(label), business_id)
         for values in rows.values_list(*fields):
             names.update(values)
     return {name for name in names if name}
