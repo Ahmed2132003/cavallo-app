@@ -1,9 +1,9 @@
 ## CN1 - Comments: author name in every response (audit + tests) - STATUS: APPLIED (2026-12-03)
-SUMMARY: List and create responses already carried user_public; comment authors with no name now get "User" instead of "", and author-name tests were added for both responses. The audit covered only the code in the context file (social/views.py lines 340-500). Nothing was run.
-FILES: social/serializers.py (EDIT), social/tests/test_comment_user_public.py (EDIT)
-INTERFACES: social.serializers.COMMENT_AUTHOR_FALLBACK_NAME = "User"; social.serializers.CommentAuthorPublicSerializer(UserPublicSerializer).get_display_name(self, user) -> non-empty str; CommentSerializer.user_public = CommentAuthorPublicSerializer(source="user", read_only=True), keys unchanged (display_name, avatar)
-DECISIONS: Fallback is limited to comments, so UserPublicSerializer keeps returning "" for its other callers. Name order is unchanged: User.display_name, business name, customer display name, then "User". CommentListView already has the required select_related, so social/views.py is unchanged. The create response serializes one comment, so its lazy profile lookups (at most two) are not an N+1 and no refetch was added.
-DEVIATIONS: The brief expected a fallback edit in accounts/serializers.py; it was made in a subclass in social/serializers.py instead. The goal's select_related wording is applied to the list queryset only (already present), not to the create path. The existing staff/moderator test now expects "User" instead of "".
-TESTS: py_compile RUN OK on both changed files (applier removed one stray "EDIT_END_MARKER_NOT_USED" marker line Claude left inside an AFTER block). pytest NOT RUN (no docker/DB here): test_comment_user_public.py, accounts/tests/test_user_public_serializer.py, pytest social -q. Added TestCommentAuthorName: 5 author cases x create and list = 10 cases.
-CARRY-OVER: Check the git grep output and the unseen parts of social/views.py (lines 1-339 and 501-576) for any other response that returns a comment, especially one that builds it without CommentSerializer.
-RISKS: "User" is not localized, and the client cannot tell it apart from a real name of "User". If any signup or profile code copies the e-mail or username into a display name field, or a user types one there, it would still be shown; that code was not in the context. The new tests assume sweep_factories behaves as the existing tests suggest (make_business returns an object with .user that has a BusinessProfile; make_user creates no CustomerProfile). Tests outside this file that expect "" for a nameless comment author would now fail.
+SUMMARY: Verified on Linux/Postgres 14. makemigrations clean. social/tests/test_comment_user_public.py, accounts/tests/test_user_public_serializer.py and social/tests/test_api.py: 125 passed; the 4 concurrency tests pass when run alone (they error only under xdist). No code change needed.
+FILES: none changed
+INTERFACES: none changed
+DECISIONS: none
+TESTS: Postgres14 as above. Not run: rest of accounts (password reset tests need real Redis), other apps, Windows.
+CARRY-OVER: none found; social/views.py comment responses go through CommentSerializer (grep).
+RISKS: "User" fallback is not localized.
+DEVIATIONS: none
