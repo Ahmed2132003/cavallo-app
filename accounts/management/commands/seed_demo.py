@@ -5,7 +5,9 @@ SD1 - seed_demo: deterministic, namespaced demo traders and customers.
                                [--verify] [--password-file PATH]
 
 Scope: users, BusinessProfile / CustomerProfile and the Free plan only (no
-media, follows or content - those are SD2/SD3).
+media or content - that is SD2). SD3 adds the follow graph: every customer
+and every trader follows every demo trader (never itself), created through
+social.services.follow_business so counters and notifications stay real.
 
 * Namespace: usernames demo_t001.. / demo_c001.., emails
   <username>@demo.cavallo.test. Only rows matching BOTH are ever reset.
@@ -42,6 +44,8 @@ from categories.models import Category
 from core.countries import COUNTRIES_BY_ISO2, normalize_iso2
 from monetization.models import Plan, Subscription
 from monetization.services import create_free_subscription
+from social.models import Follow
+from social.services import follow_business
 
 User = get_user_model()
 
@@ -192,6 +196,132 @@ def verify_demo(traders, customers):
         .filter(n__gt=1)
     )
     problems.extend(f"duplicate demo email {d['lowered']}" for d in dupes)
+    problems.extend(verify_follow_graph(traders, customers))
+    return problems
+
+
+def seed_follows(traders, customers):
+    """
+    Create every missing follow of the demo graph through the real service
+    (social.services.follow_business). Returns (created, already_present).
+
+    Graph: each of the first `customers` demo customers and each of the
+    first `traders` demo traders follows every one of those traders, except
+    a trader never follows itself. Existing rows are skipped (no duplicate,
+    no counter change, no notification). No bulk_create, no direct counter
+    updates. Demo users beyond the requested counts are never touched.
+    """
+    t_names = [demo_username("t", i) for i in range(1, traders + 1)]
+    c_names = [demo_username("c", i) for i in range(1, customers + 1)]
+    users = {
+        u.username: u for u in User.objects.filter(username__in=t_names + c_names)
+    }
+    profiles = {
+        p.user_id: p
+        for p in BusinessProfile.objects.filter(user__username__in=t_names)
+    }
+    targets = [
+        (users[n], profiles[users[n].pk])
+        for n in t_names
+        if n in users and users[n].pk in profiles
+    ]
+    followers = [users[n] for n in c_names + t_names if n in users]
+    existing = set(
+        Follow.objects.filter(
+            follower_id__in=[u.pk for u in followers],
+            business_id__in=[p.pk for _owner, p in targets],
+        ).values_list("follower_id", "business_id")
+    )
+    created = present = 0
+    for follower in followers:
+        for owner, profile in targets:
+            if owner.pk == follower.pk:
+                continue
+            if (follower.pk, profile.pk) in existing:
+                present += 1
+            elif follow_business(follower, profile):
+                created += 1
+            else:
+                present += 1
+    return created, present
+
+
+def follower_counts(traders):
+    """[(username, actual Follow rows pointing at that trader)] in order."""
+    names = [demo_username("t", i) for i in range(1, traders + 1)]
+    rows = (
+        Follow.objects.filter(business__user__username__in=names)
+        .order_by()
+        .values_list("business__user__username")
+        .annotate(n=Count("pk"))
+    )
+    counts = dict(rows)
+    return [(name, counts.get(name, 0)) for name in names]
+
+
+def verify_follow_graph(traders, customers):
+    """
+    Follow-graph problems (empty list = fine). Checks that every customer
+    and trader follows every demo trader, that no trader follows itself,
+    and that BusinessProfile.follower_count / User.following_count equal
+    the real Follow rows. Users or profiles that are missing are skipped
+    here (the account checks in verify_demo already report them).
+    """
+    problems = []
+    t_names = [demo_username("t", i) for i in range(1, traders + 1)]
+    c_names = [demo_username("c", i) for i in range(1, customers + 1)]
+    users = {
+        u.username: u for u in User.objects.filter(username__in=t_names + c_names)
+    }
+    profiles = {
+        p.user_id: p
+        for p in BusinessProfile.objects.filter(user__username__in=t_names)
+    }
+    targets = [
+        (n, users[n], profiles[users[n].pk])
+        for n in t_names
+        if n in users and users[n].pk in profiles
+    ]
+    followers = [(n, users[n]) for n in c_names + t_names if n in users]
+    profile_ids = [p.pk for _n, _u, p in targets]
+    follower_ids = [u.pk for _n, u in followers]
+    pairs = set(
+        Follow.objects.filter(
+            follower_id__in=follower_ids, business_id__in=profile_ids
+        ).values_list("follower_id", "business_id")
+    )
+    for fname, fuser in followers:
+        for tname, tuser, profile in targets:
+            has_row = (fuser.pk, profile.pk) in pairs
+            if fuser.pk == tuser.pk:
+                if has_row:
+                    problems.append(f"{fname}: follows itself")
+            elif not has_row:
+                problems.append(f"{fname}: not following {tname}")
+    incoming = dict(
+        Follow.objects.filter(business_id__in=profile_ids)
+        .order_by()
+        .values_list("business_id")
+        .annotate(n=Count("pk"))
+    )
+    for tname, _tuser, profile in targets:
+        actual = incoming.get(profile.pk, 0)
+        if profile.follower_count != actual:
+            problems.append(
+                f"{tname}: follower_count {profile.follower_count} != {actual} Follow rows"
+            )
+    outgoing = dict(
+        Follow.objects.filter(follower_id__in=follower_ids)
+        .order_by()
+        .values_list("follower_id")
+        .annotate(n=Count("pk"))
+    )
+    for fname, fuser in followers:
+        actual = outgoing.get(fuser.pk, 0)
+        if fuser.following_count != actual:
+            problems.append(
+                f"{fname}: following_count {fuser.following_count} != {actual} Follow rows"
+            )
     return problems
 
 
@@ -251,6 +381,12 @@ class Command(BaseCommand):
                 pass
             self.stdout.write(f"Demo password (shown once): {password}")
             self.stdout.write(f"Saved to {pw_path}")
+
+        if traders:
+            created, existing = seed_follows(traders, customers)
+            self.stdout.write(f"Follows: created {created}, already present {existing}.")
+            for name, count in follower_counts(traders):
+                self.stdout.write(f"{name}: {count} followers")
 
         if options["verify"]:
             problems = verify_demo(traders, customers)
