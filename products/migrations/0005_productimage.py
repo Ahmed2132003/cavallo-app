@@ -12,7 +12,8 @@ def backfill_cover_images(apps, schema_editor):
     Product = apps.get_model("products", "Product")
     ProductImage = apps.get_model("products", "ProductImage")
     qs = (
-        Product._base_manager.exclude(image__isnull=True)
+        Product._base_manager.filter(images__isnull=True)
+        .exclude(image__isnull=True)
         .exclude(image="")
         .only("pk", "image", "is_deleted", "deleted_at")
     )
