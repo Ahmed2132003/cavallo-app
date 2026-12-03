@@ -41,7 +41,6 @@ DEVIATIONS:
 - **Product approval:** `Product` is not Moderatable, so it has no approval state. It is simply active. This overrides the brief.
 - **Brief:** the pasted brief starts with an unfilled placeholder and is cut off at the end. IM2, IM3 and the recompute command it lists were not in the context file. New tests are in a new file, as your note asked.
 
-TESTS: NOT RUN. This covers the new tests, the SD1 tests, a syntax or import check, patch application, JPEG and mp4 generation, and the Docker commands.
 
 TESTS: Linux, Postgres 14. accounts/tests/test_seed_demo_media.py + test_seed_demo.py 19 passed, none skipped. Manual on a migrated DB: seed_demo --reset --traders 100 --customers 100 --media --verify OK in 9.5s, second run OK (idempotent), about 100 KB storage used per trader of 104857600. Not run: Docker, S3 backend, Windows, wider regression (see commit report).
 
