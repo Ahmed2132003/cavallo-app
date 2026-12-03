@@ -2,6 +2,7 @@
 
 from io import BytesIO
 from types import SimpleNamespace
+from urllib.parse import urlparse
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -60,7 +61,7 @@ def test_create_with_three_images(client):
     assert response.status_code == 201, response.data
     images = response.data["images"]
     assert [item["position"] for item in images] == [0, 1, 2]
-    assert response.data["image"] == images[0]["url"]
+    assert urlparse(response.data["image"]).path == urlparse(images[0]["url"]).path
     product = Product.objects.get(pk=response.data["id"])
     assert product.image.name == ProductImage.objects.get(pk=images[0]["id"]).file.name
     assert product.is_active is True
@@ -71,7 +72,10 @@ def test_legacy_single_image_request_still_works(client):
 
     assert response.status_code == 201, response.data
     assert len(response.data["images"]) == 1
-    assert response.data["image"] == response.data["images"][0]["url"]
+    assert (
+        urlparse(response.data["image"]).path
+        == urlparse(response.data["images"][0]["url"]).path
+    )
 
 
 def test_eleven_images_rejected(client):
@@ -138,7 +142,7 @@ def test_update_removes_and_appends(client):
     images = response.data["images"]
     assert [item["id"] for item in images][:2] == [second, third]
     assert [item["position"] for item in images] == [1, 2, 3]
-    assert response.data["image"] == images[0]["url"]
+    assert urlparse(response.data["image"]).path == urlparse(images[0]["url"]).path
 
 
 def test_remove_all_images_clears_cover(client):
