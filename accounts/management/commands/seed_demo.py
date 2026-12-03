@@ -1,0 +1,354 @@
+"""
+SD1 - seed_demo: deterministic, namespaced demo traders and customers.
+
+    python manage.py seed_demo [--reset] [--traders 100] [--customers 100]
+                               [--verify] [--password-file PATH]
+
+Scope: users, BusinessProfile / CustomerProfile and the Free plan only (no
+media, follows or content - those are SD2/SD3).
+
+* Namespace: usernames demo_t001.. / demo_c001.., emails
+  <username>@demo.cavallo.test. Only rows matching BOTH are ever reset.
+* Free plan: the BusinessProfile post_save signal in monetization/signals.py
+  creates it via create_free_subscription(). This command never builds a
+  Subscription itself; it only calls that same idempotent service again as a
+  safety net for a profile that exists without a subscription.
+* Refuses to run when the settings module is prod/production/staging.
+* Password: one password for every demo user. It is generated once, saved
+  to a gitignored file and printed once. Re-runs reuse the file and print
+  nothing.
+* --reset deletes the demo rows, then seeding continues with the requested
+  counts (pass --traders 0 --customers 0 for a pure reset).
+* --verify runs after seeding; any problem makes the command fail.
+"""
+
+import os
+import random
+import secrets
+from pathlib import Path
+
+import phonenumbers
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import make_password
+from django.core.exceptions import ObjectDoesNotExist
+from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
+from django.db.models import Count
+from django.db.models.functions import Lower
+
+from businesses.models import BusinessProfile, CustomerProfile
+from categories.models import Category
+from core.countries import COUNTRIES_BY_ISO2, normalize_iso2
+from monetization.models import Plan, Subscription
+from monetization.services import create_free_subscription
+
+User = get_user_model()
+
+EMAIL_DOMAIN = "demo.cavallo.test"
+DEMO_USERNAME_REGEX = r"^demo_[tc][0-9]{3,}$"
+BLOCKED_SETTINGS = {"prod", "production", "staging"}
+DEFAULT_PASSWORD_FILE = ".demo_seed_password"
+# "100 MB" accepted as decimal or binary megabytes.
+FREE_QUOTA_RANGE = (100 * 1000 * 1000, 100 * 1024 * 1024)
+ACTIVE_STATUSES = (Subscription.STATUS_TRIALING, Subscription.STATUS_ACTIVE)
+
+# iso2 -> (mobile prefixes, digits after the prefix, cities). Candidates are
+# always re-validated with phonenumbers; see make_phone().
+SEED_COUNTRIES = {
+    "EG": (("10", "11", "12", "15"), 8, ("Cairo", "Giza", "Alexandria")),
+    "SA": (("50", "53", "55", "56"), 7, ("Riyadh", "Jeddah", "Dammam")),
+    "AE": (("50", "52", "55", "56"), 7, ("Dubai", "Abu Dhabi", "Sharjah")),
+    "JO": (("77", "78", "79"), 7, ("Amman", "Irbid", "Zarqa")),
+    "KW": (("5", "6", "9"), 7, ("Kuwait City", "Hawalli", "Salmiya")),
+    "QA": (("33", "55", "66", "77"), 6, ("Doha", "Al Rayyan", "Al Wakrah")),
+    "MA": (("6", "7"), 8, ("Casablanca", "Rabat", "Marrakesh")),
+    "BH": (("3",), 7, ("Manama", "Riffa", "Muharraq")),
+}
+SEED_ISO = tuple(SEED_COUNTRIES)
+
+
+def demo_username(kind, index):
+    return f"demo_{kind}{index:03d}"
+
+
+def demo_email(username):
+    return f"{username}@{EMAIL_DOMAIN}"
+
+
+def is_prod_settings():
+    module = getattr(settings, "SETTINGS_MODULE", "") or ""
+    return module.rsplit(".", 1)[-1].lower() in BLOCKED_SETTINGS
+
+
+def is_valid_e164(value):
+    try:
+        parsed = phonenumbers.parse(value, None)
+    except phonenumbers.NumberParseException:
+        return False
+    return phonenumbers.is_valid_number(parsed) and (
+        phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        == value
+    )
+
+
+def make_phone(iso2, rng):
+    """Deterministic valid E.164 mobile number for ``iso2``."""
+    prefixes, rest, _cities = SEED_COUNTRIES[iso2]
+    dial = COUNTRIES_BY_ISO2[iso2].dial_code
+    for _ in range(40):
+        digits = "".join(rng.choice("0123456789") for _ in range(rest))
+        number = dial + rng.choice(prefixes) + digits
+        if is_valid_e164(number):
+            return number
+    example = phonenumbers.example_number_for_type(
+        iso2, phonenumbers.PhoneNumberType.MOBILE
+    )
+    if example is None:
+        raise CommandError(f"Cannot build a valid phone number for {iso2}.")
+    return phonenumbers.format_number(example, phonenumbers.PhoneNumberFormat.E164)
+
+
+def _related(obj, attr):
+    try:
+        return getattr(obj, attr)
+    except ObjectDoesNotExist:
+        return None
+
+
+def reset_demo():
+    """Delete ONLY demo rows (username AND email namespace). Returns count."""
+    ids = list(
+        User.objects.filter(
+            username__regex=DEMO_USERNAME_REGEX,
+            email__iendswith="@" + EMAIL_DOMAIN,
+            is_staff=False,
+            is_superuser=False,
+        ).values_list("pk", flat=True)
+    )
+    Subscription.objects.filter(business__user_id__in=ids).delete()
+    BusinessProfile._base_manager.filter(user_id__in=ids).delete()
+    CustomerProfile._base_manager.filter(user_id__in=ids).delete()
+    User.objects.filter(pk__in=ids).delete()
+    return len(ids)
+
+
+def verify_demo(traders, customers):
+    """Return a list of problem strings (empty list = everything is fine)."""
+    problems = []
+    t_names = [demo_username("t", i) for i in range(1, traders + 1)]
+    c_names = [demo_username("c", i) for i in range(1, customers + 1)]
+    users = {
+        u.username: u
+        for u in User.objects.filter(username__in=t_names + c_names).select_related(
+            "business_profile__subscription__plan", "customer_profile"
+        )
+    }
+    for name in t_names:
+        user = users.get(name)
+        if user is None:
+            problems.append(f"{name}: user missing")
+            continue
+        if user.email != demo_email(name) or user.account_type != "business":
+            problems.append(f"{name}: wrong email or account_type")
+        profile = _related(user, "business_profile")
+        if profile is None or getattr(profile, "is_deleted", False):
+            problems.append(f"{name}: BusinessProfile missing")
+            continue
+        if not profile.business_name or not profile.city:
+            problems.append(f"{name}: incomplete BusinessProfile")
+        if normalize_iso2(profile.country) != profile.country:
+            problems.append(f"{name}: invalid country {profile.country!r}")
+        if profile.category_id is None:
+            problems.append(f"{name}: no category")
+        if not is_valid_e164(profile.phone_number):
+            problems.append(f"{name}: invalid phone {profile.phone_number!r}")
+        sub = _related(profile, "subscription")
+        if sub is None:
+            problems.append(f"{name}: no subscription")
+        elif sub.plan.code != "free" or sub.status not in ACTIVE_STATUSES:
+            problems.append(f"{name}: subscription not an active free plan")
+        elif not FREE_QUOTA_RANGE[0] <= sub.quota_bytes <= FREE_QUOTA_RANGE[1]:
+            problems.append(f"{name}: free quota is {sub.quota_bytes} bytes")
+    for name in c_names:
+        user = users.get(name)
+        if user is None:
+            problems.append(f"{name}: user missing")
+            continue
+        if user.email != demo_email(name) or user.account_type != "customer":
+            problems.append(f"{name}: wrong email or account_type")
+        profile = _related(user, "customer_profile")
+        if profile is None or getattr(profile, "is_deleted", False):
+            problems.append(f"{name}: CustomerProfile missing")
+        elif not profile.display_name or not profile.city:
+            problems.append(f"{name}: incomplete CustomerProfile")
+        elif normalize_iso2(profile.country) != profile.country:
+            problems.append(f"{name}: invalid country {profile.country!r}")
+    dupes = (
+        User.objects.filter(email__iendswith="@" + EMAIL_DOMAIN)
+        .annotate(lowered=Lower("email"))
+        .values("lowered")
+        .annotate(n=Count("pk"))
+        .filter(n__gt=1)
+    )
+    problems.extend(f"duplicate demo email {d['lowered']}" for d in dupes)
+    return problems
+
+
+class Command(BaseCommand):
+    help = "Create deterministic demo traders and customers (dev/test only)."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--reset", action="store_true", help="Delete demo rows first.")
+        parser.add_argument("--traders", type=int, default=100)
+        parser.add_argument("--customers", type=int, default=100)
+        parser.add_argument("--verify", action="store_true", help="Verify after seeding.")
+        parser.add_argument(
+            "--password-file",
+            default="",
+            help=f"Where the demo password is saved (default <BASE_DIR>/{DEFAULT_PASSWORD_FILE}).",
+        )
+
+    def handle(self, *args, **options):
+        if is_prod_settings():
+            raise CommandError(
+                f"seed_demo refuses to run on {settings.SETTINGS_MODULE}."
+            )
+        traders, customers = options["traders"], options["customers"]
+        if traders < 0 or customers < 0:
+            raise CommandError("--traders and --customers must be >= 0.")
+        if traders and not Plan.objects.filter(code="free").exists():
+            raise CommandError("No Plan with code='free'. Seed the plans first.")
+        categories = []
+        if traders:
+            categories = list(
+                Category.objects.filter(is_active=True, parent__isnull=False).order_by("slug")
+            ) or list(Category.objects.filter(is_active=True).order_by("slug"))
+            if not categories:
+                raise CommandError("No active categories. Seed the categories first.")
+
+        pw_path = Path(options["password_file"] or Path(getattr(settings, "BASE_DIR", ".")) / DEFAULT_PASSWORD_FILE)
+        password, is_new = self._resolve_password(pw_path)
+        hashed = make_password(password)
+
+        with transaction.atomic():
+            if options["reset"]:
+                self.stdout.write(f"Reset: removed {reset_demo()} demo users.")
+            for i in range(1, traders + 1):
+                self._seed_trader(i, hashed, is_new, categories)
+            for i in range(1, customers + 1):
+                self._seed_customer(i, hashed, is_new)
+        self.stdout.write(f"Seeded {traders} traders and {customers} customers.")
+
+        if is_new and (traders or customers):
+            pw_path.write_text(
+                f"# Cavallo demo seed password (gitignored, never commit)\n{password}\n",
+                encoding="utf-8",
+            )
+            try:
+                os.chmod(pw_path, 0o600)
+            except OSError:
+                pass
+            self.stdout.write(f"Demo password (shown once): {password}")
+            self.stdout.write(f"Saved to {pw_path}")
+
+        if options["verify"]:
+            problems = verify_demo(traders, customers)
+            if problems:
+                shown = "\n".join(problems[:20])
+                raise CommandError(f"Verification failed ({len(problems)} problems):\n{shown}")
+            self.stdout.write("Verification OK.")
+
+    def _resolve_password(self, path):
+        if path.is_file():
+            lines = [
+                ln.strip()
+                for ln in path.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.startswith("#")
+            ]
+            if lines:
+                return lines[-1], False
+        parent = path.resolve().parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK):
+            raise CommandError(f"Cannot write the password file in {parent}.")
+        return secrets.token_urlsafe(12), True
+
+    def _upsert_user(self, username, account_type, display_name, hashed, reset_password):
+        email = demo_email(username)
+        user = User.objects.filter(username=username).first()
+        if user is None:
+            if User.objects.filter(email__iexact=email).exists():
+                raise CommandError(f"Email {email} belongs to another user.")
+            return User.objects.create(
+                username=username, email=email, account_type=account_type,
+                display_name=display_name, password=hashed, is_active=True,
+            )
+        if user.email.lower() != email:
+            raise CommandError(f"{username} exists but is not a demo user; refusing to touch it.")
+        wanted = {"account_type": account_type, "display_name": display_name, "is_active": True}
+        if reset_password:
+            wanted["password"] = hashed
+        changed = [k for k, v in wanted.items() if getattr(user, k) != v]
+        for key in changed:
+            setattr(user, key, wanted[key])
+        if changed:
+            user.save()
+        return user
+
+    def _seed_trader(self, i, hashed, reset_password, categories):
+        rng = random.Random(f"seed_demo:t:{i}")
+        username = demo_username("t", i)
+        iso2 = SEED_ISO[(i - 1) % len(SEED_ISO)]
+        fields = {
+            "business_name": f"Demo {'Factory' if i % 5 == 0 else 'Trader'} {i:03d}",
+            "business_type": (
+                BusinessProfile.BUSINESS_TYPE_FACTORY if i % 5 == 0
+                else BusinessProfile.BUSINESS_TYPE_TRADER
+            ),
+            "country": iso2,
+            "city": rng.choice(SEED_COUNTRIES[iso2][2]),
+            "category": rng.choice(categories),
+            "phone_number": make_phone(iso2, rng),
+            "description": f"Demo account {username}.",
+        }
+        user = self._upsert_user(
+            username, User.ACCOUNT_TYPE_BUSINESS, fields["business_name"], hashed, reset_password
+        )
+        profile = BusinessProfile._base_manager.filter(user=user).first()
+        if profile is None:
+            # post_save signal (monetization/signals.py) creates the Free plan.
+            profile = BusinessProfile.objects.create(user=user, **fields)
+        else:
+            if getattr(profile, "is_deleted", False):
+                raise CommandError(f"{username} has a soft-deleted profile; run --reset.")
+            changed = [k for k, v in fields.items() if getattr(profile, k) != v]
+            for key in changed:
+                setattr(profile, key, fields[key])
+            if changed:
+                profile.save()
+        # Idempotent service: returns the signal-created row, never a second one.
+        create_free_subscription(profile)
+
+    def _seed_customer(self, i, hashed, reset_password):
+        rng = random.Random(f"seed_demo:c:{i}")
+        username = demo_username("c", i)
+        iso2 = SEED_ISO[(i + 2) % len(SEED_ISO)]
+        fields = {
+            "display_name": f"Demo Customer {i:03d}",
+            "country": iso2,
+            "city": rng.choice(SEED_COUNTRIES[iso2][2]),
+        }
+        user = self._upsert_user(
+            username, User.ACCOUNT_TYPE_CUSTOMER, fields["display_name"], hashed, reset_password
+        )
+        profile = CustomerProfile._base_manager.filter(user=user).first()
+        if profile is None:
+            CustomerProfile.objects.create(user=user, **fields)
+            return
+        if getattr(profile, "is_deleted", False):
+            raise CommandError(f"{username} has a soft-deleted profile; run --reset.")
+        changed = [k for k, v in fields.items() if getattr(profile, k) != v]
+        for key in changed:
+            setattr(profile, key, fields[key])
+        if changed:
+            profile.save()

@@ -33,3 +33,6 @@ htmlcov/
 .pytest_cache/
 celerybeat-schedule
 handoff/
+
+# Demo seed credentials (SD1) - never commit
+.demo_seed_password
