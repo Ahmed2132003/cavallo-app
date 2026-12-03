@@ -154,6 +154,47 @@ def test_reset_deletes_only_demo_records(seeded):
     assert Subscription.objects.filter(business_id=real_profile.pk).exists()
 
 
+def test_reset_deletes_demo_products_before_the_profile(seeded):
+    """Product.business is PROTECT: reset must delete demo content first.
+
+    Windows run of part/SD3 hit ProtectedError on BusinessProfile.delete()
+    because a demo trader still owned a Product. Reset now clears the
+    demo-owned content rows before the profiles.
+    """
+    business = BusinessProfile.objects.get(user__username="demo_t001")
+    product = Product.objects.create(
+        business=business,
+        category=Category.objects.create(name="Reset Demo Category"),
+        name="Demo Product",
+        description="d",
+        price="10.00",
+        currency=Product.CURRENCY_EGP,
+    )
+    real = User.objects.create_user(
+        username="real_owner2", email="real2@example.com", password="x-Pass-12345",
+        account_type="business",
+    )
+    real_profile = BusinessProfile.objects.create(
+        user=real, business_name="Real Two", business_type="trader", country="EG", city="Cairo"
+    )
+    real_product = Product.objects.create(
+        business=real_profile,
+        category=Category.objects.create(name="Real Category"),
+        name="Real Product",
+        description="d",
+        price="20.00",
+        currency=Product.CURRENCY_EGP,
+    )
+
+    run(seeded, "--reset", "--traders", "0", "--customers", "0")
+
+    assert not Product._base_manager.filter(pk=product.pk).exists()
+    assert not BusinessProfile._base_manager.filter(pk=business.pk).exists()
+    assert demo_traders().count() == 0 and demo_customers().count() == 0
+    assert Product._base_manager.filter(pk=real_product.pk).exists()
+    assert BusinessProfile._base_manager.filter(pk=real_profile.pk).exists()
+
+
 def test_reset_then_seed_recreates_population(seeded):
     run(seeded, "--reset", "--traders", "6", "--customers", "4", "--verify")
     assert demo_traders().count() == 6 and demo_customers().count() == 4

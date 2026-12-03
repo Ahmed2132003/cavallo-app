@@ -120,6 +120,52 @@ def _related(obj, attr):
         return None
 
 
+def _delete_demo_owned_content(business_ids, user_ids):
+    """Delete demo-owned rows whose FKs PROTECT BusinessProfile or User.
+
+    BusinessProfile is protected by Product, Post, Reel, Story, Order,
+    chat.ProductInterest and the analytics event tables, and User by
+    Order.customer, so deleting a demo profile (or user) while any of those
+    rows exist raises ProtectedError. Rows go through querysets, which bypass
+    the per-model delete() overrides (OrderEvent is append-only per instance;
+    a queryset delete is the supported escape hatch).
+
+    Empty id lists make every filter a no-op, so callers need no guard.
+    """
+    from django.db.models import Q
+
+    from analytics.models import (
+        ContentViewEvent,
+        ExternalContentMetricSnapshot,
+        ProductViewEvent,
+    )
+    from chat.models import ConversationProductInterest
+    from content.models import Post, Reel
+    from orders.models import Order, OrderEvent
+    from products.models import Product
+    from stories.models import Story
+
+    demo_orders = Order.objects.filter(
+        Q(business_id__in=business_ids) | Q(customer_id__in=user_ids)
+    )
+    OrderEvent.objects.filter(order__in=demo_orders).delete()
+    demo_orders.delete()
+
+    ConversationProductInterest.objects.filter(
+        Q(business_id__in=business_ids) | Q(customer_id__in=user_ids)
+    ).delete()
+    ProductViewEvent.objects.filter(business_id__in=business_ids).delete()
+    ContentViewEvent.objects.filter(business_id__in=business_ids).delete()
+    ExternalContentMetricSnapshot.objects.filter(
+        business_id__in=business_ids
+    ).delete()
+
+    Product._base_manager.filter(business_id__in=business_ids).delete()
+    Post._base_manager.filter(business_id__in=business_ids).delete()
+    Reel._base_manager.filter(business_id__in=business_ids).delete()
+    Story._base_manager.filter(business_id__in=business_ids).delete()
+
+
 def reset_demo():
     """Delete ONLY demo rows (username AND email namespace). Returns count."""
     ids = list(
@@ -130,6 +176,12 @@ def reset_demo():
             is_superuser=False,
         ).values_list("pk", flat=True)
     )
+    business_ids = list(
+        BusinessProfile._base_manager.filter(user_id__in=ids).values_list(
+            "pk", flat=True
+        )
+    )
+    _delete_demo_owned_content(business_ids, ids)
     Subscription.objects.filter(business__user_id__in=ids).delete()
     BusinessProfile._base_manager.filter(user_id__in=ids).delete()
     CustomerProfile._base_manager.filter(user_id__in=ids).delete()
