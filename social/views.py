@@ -80,11 +80,9 @@ def _invalidate_home_feed_cache(user_id):
     same sanctioned invalidation pattern as businesses/signals.py (P-030).
     Imported lazily: feed.views pulls in feed.services -> social.models.
     """
-    from django.core.cache import cache
+    from .services import invalidate_home_feed_cache
 
-    from feed.views import _feed_home_cache_key
-
-    cache.delete(_feed_home_cache_key(user_id))
+    invalidate_home_feed_cache(user_id)
 
 
 class FollowToggleView(APIView):
@@ -96,36 +94,14 @@ class FollowToggleView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, pk):
+        # Local import: the follow logic (Follow row, atomic counters,
+        # new_follower notification, feed cache invalidation) lives in
+        # social.services.follow_business since SD3, shared with the
+        # seed_demo command. Behaviour of this endpoint is unchanged.
+        from .services import follow_business
+
         business = _get_business_or_404(pk)
-
-        with transaction.atomic():
-            _follow, created = Follow.objects.get_or_create(
-                follower=request.user, business=business
-            )
-            if created:
-                BusinessProfile.objects.filter(pk=business.pk).update(
-                    follower_count=F("follower_count") + 1
-                )
-                User.objects.filter(pk=request.user.pk).update(
-                    following_count=F("following_count") + 1
-                )
-
-        # Part P-079: notify the followed business's owner, only for a
-        # genuinely new follow (never on an idempotent repeat) and never
-        # for someone following their own business. Runs after the
-        # transaction.atomic() block has committed.
-        if created and business.user_id != request.user.id:
-            enqueue_notification(
-                recipient_id=business.user_id,
-                notification_type="new_follower",
-                title="New follower",
-                body="Someone started following your business.",
-                deep_link_type="business_profile",
-                target_id=business.pk,
-                params={},
-            )
-
-        _invalidate_home_feed_cache(request.user.id)
+        follow_business(request.user, business)
         return Response({"following": True})
 
     def delete(self, request, pk):

@@ -11,9 +11,12 @@ then call this function, rather than re-implementing the threshold
 logic. Same seam pattern as P-038 consuming P-037's services.
 """
 
+from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
-from .models import Comment
+from .models import Comment, Follow
 
 # PLACEHOLDER pending real-world tuning: the number of reports at which
 # a Comment is auto-hidden. Deliberately a module-level constant (read
@@ -53,3 +56,76 @@ def check_and_hide_if_threshold_exceeded(comment: Comment) -> bool:
         comment.is_hidden = True
         return True
     return False
+
+
+def invalidate_home_feed_cache(user_id):
+    """
+    Drop the cached first home-feed page of `user_id` (Part P-094, F-5).
+    Following or unfollowing changes that user's feed immediately, so the
+    90 s page cache must not survive it. Moved here from social/views.py
+    so that every caller of `follow_business` gets the same invalidation.
+    Imported lazily: feed.views pulls in feed.services -> social.models.
+    """
+    from django.core.cache import cache
+
+    from feed.views import _feed_home_cache_key
+
+    cache.delete(_feed_home_cache_key(user_id))
+
+
+def follow_business(user, business) -> bool:
+    """
+    Make `user` follow `business` (a BusinessProfile). Idempotent.
+
+    This is THE follow logic, moved out of FollowToggleView.post (P-052,
+    P-079, P-094) without any behaviour change, so the API view and the
+    seed_demo command (SD3) share one code path:
+
+    - Follow row via get_or_create (unique_together makes it race-safe).
+    - Only when the row is genuinely new: atomic F() increments of
+      BusinessProfile.follower_count and User.following_count, inside one
+      transaction.atomic() together with the row creation.
+    - After that transaction: a "new_follower" notification to the
+      business owner, only for a genuinely new follow and never when the
+      user follows their own business.
+    - The follower's cached home feed page is always invalidated.
+
+    Returns True ONLY if this call created the Follow row, False if the
+    relationship already existed (nothing was changed or notified).
+
+    Self-follow is NOT blocked here (the view never blocked it either);
+    callers that must avoid it (seed_demo) skip it themselves.
+
+    Dependencies are imported lazily so that importing social.services
+    never pulls in notifications or businesses at import time.
+    """
+    from businesses.models import BusinessProfile
+    from notifications.tasks import enqueue_notification
+
+    User = get_user_model()
+
+    with transaction.atomic():
+        _follow, created = Follow.objects.get_or_create(
+            follower=user, business=business
+        )
+        if created:
+            BusinessProfile.objects.filter(pk=business.pk).update(
+                follower_count=F("follower_count") + 1
+            )
+            User.objects.filter(pk=user.pk).update(
+                following_count=F("following_count") + 1
+            )
+
+    if created and business.user_id != user.id:
+        enqueue_notification(
+            recipient_id=business.user_id,
+            notification_type="new_follower",
+            title="New follower",
+            body="Someone started following your business.",
+            deep_link_type="business_profile",
+            target_id=business.pk,
+            params={},
+        )
+
+    invalidate_home_feed_cache(user.id)
+    return created
