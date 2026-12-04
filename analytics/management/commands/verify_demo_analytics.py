@@ -42,10 +42,6 @@ PRODUCTS = "build_product_rows"
 CONTENT = "build_content_rows"
 ORDERS = "build_orders_summary"
 
-INTEREST_REASON = (
-    "the seed formulas do not define ConversationProductInterest rows"
-)
-
 
 @dataclass(frozen=True)
 class Skip:
@@ -125,12 +121,28 @@ def orders_in_window(j, traders, customers, date_from, date_to, now):
     return found
 
 
+def interests_in_window(j, traders, customers, date_from, date_to, now):
+    """Number of ConversationProductInterest rows of trader j, by seed time.
+
+    Only customer chats create interest rows: one row per chat (one demo
+    product per trader), stamped first_opened_at = commerce_base(i, j, now).
+    """
+    return sum(
+        1
+        for kind, a, target in commerce.planned_actions(traders, customers)
+        if kind == "customer_chat"
+        and target == j
+        and _in_window(commerce.commerce_base(a, j, now), date_from, date_to)
+    )
+
+
 def expected_for_trader(
     j, traders, customers, date_from, date_to, now, views_complete=True
 ):
     """{(metric, function): expected value or Skip}."""
     eng = engagement_in_window(j, traders, customers, date_from, date_to, now)
     orders = orders_in_window(j, traders, customers, date_from, date_to, now)
+    interests = interests_in_window(j, traders, customers, date_from, date_to, now)
 
     def total(action, kinds):
         return sum(eng[(kind, action)] for kind in kinds)
@@ -199,22 +211,29 @@ def expected_for_trader(
         ratio(completed, product_views) if views_complete else None
     )
 
-    for key in (
-        ("interests", OVERVIEW),
-        ("interested_customers", OVERVIEW),
-        ("interests", PRODUCTS),
-        ("funnel.interests", FUNNEL),
-        ("funnel.rate.views->interests", FUNNEL),
-        ("funnel.rate.interests->orders", FUNNEL),
-    ):
-        exp[key] = Skip(INTEREST_REASON)
+    # One interest row per customer chat and one chat per (customer, trader),
+    # so rows and distinct customers are the same number. The views->interests
+    # rate is None without full view coverage (like overall_rate);
+    # skip_missing_rollups then turns it into SKIP.
+    exp[("interests", OVERVIEW)] = interests
+    exp[("interested_customers", OVERVIEW)] = interests
+    exp[("interests", PRODUCTS)] = interests
+    exp[("funnel.interests", FUNNEL)] = interests
+    exp[("funnel.rate.views->interests", FUNNEL)] = (
+        ratio(interests, product_views) if views_complete else None
+    )
+    exp[("funnel.rate.interests->orders", FUNNEL)] = ratio(ordering, interests)
     return exp
 
 
 def is_view_derived(metric, function):
     if function == CONTENT:
         return True
-    if metric in ("funnel.views", "funnel.overall_rate"):
+    if metric in (
+        "funnel.views",
+        "funnel.overall_rate",
+        "funnel.rate.views->interests",
+    ):
         return True
     if function == OVERVIEW:
         return metric in (

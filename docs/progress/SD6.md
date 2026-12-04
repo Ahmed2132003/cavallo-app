@@ -1,54 +1,48 @@
 ## SD6 - Analytics verification: expected vs computed - STATUS: APPLIED (2026-12-05)
 
-
 SUMMARY:
-Adds `verify_demo_analytics`, which compares windowed expectations from the seed formulas with the five metric functions for at least 5 traders. It prints a PASS/FAIL/SKIP table, period notes, one line per FAIL and the SUMMARY line. Interest metrics are SKIP. No findings are available yet because the command has not been run.
+Removes the interest SKIP from verify_demo_analytics and replaces it with expectations computed from the seed formulas. The new helper `interests_in_window` counts the customer chats (i, j) planned by `commerce.planned_actions` whose `commerce_base(i, j, now)` falls in the window. That count is the expected value for six metric keys. Three tests were added. Interest findings will only appear on the first real run.
 
 FILES:
-analytics/management/__init__.py (new, empty)
-analytics/management/commands/__init__.py (new, empty)
-analytics/management/commands/verify_demo_analytics.py (new)
-analytics/tests/test_verify_demo_analytics.py (new, 4 tests)
+- analytics/management/commands/verify_demo_analytics.py (edited)
+- analytics/tests/test_verify_demo_analytics.py (edited, 3 tests and the imports they need)
 
 INTERFACES:
-python manage.py verify_demo_analytics [--traders 6] [--customers 24] [--sample 5] [--days 30] [--rollup] [--seeded-at ISO]
-expected_for_trader(j, traders, customers, date_from, date_to, now, views_complete=True) -> {(metric, function): value | Skip}
-actual_for_trader(business, date_from, date_to) -> {(metric, function): value}
-compare(expected, actual) -> [Result(metric, function, expected, actual, result, reason)]
-skip_missing_rollups(expected, coverage) -> dict
-format_row(trader, result) -> str
-format_failure(trader, result) -> str
-check_seed_size(traders, customers) -> None, raises CommandError
+- `interests_in_window(j, traders, customers, date_from, date_to, now) -> int`
+- `INTEREST_REASON` is removed. Nothing else in the context references it.
+- `expected_for_trader(...)` signature is unchanged. These keys now hold numbers, no longer Skip:
+  - ("interests", build_overview), ("interested_customers", build_overview), ("interests", build_product_rows), ("funnel.interests", build_funnel): the int count.
+  - ("funnel.rate.views->interests", build_funnel): `ratio(interests, product_views)` if views_complete, else None.
+  - ("funnel.rate.interests->orders", build_funnel): `ratio(ordering, interests)`.
+- `is_view_derived` now also returns True for "funnel.rate.views->interests", so incomplete rollups give SKIP with the existing "rollups missing" reason.
 
 DECISIONS:
-Expected values count only actions and orders whose seed timestamp falls inside the period. expected_counts and expected_trader_totals have no dates, so they are used to report how much falls outside it.
-"confirmed" follows C.SALES_STATUSES (confirmed and beyond). "completed" means delivered.
-"saves" means content saves (the formulas give 0). Product saves are checked separately as "product_saves".
-View-derived metrics are SKIP when rollup coverage of the period is incomplete.
---sample values below 5 are raised to 5. The first K traders are checked.
+- Expected interests equal `interested_customers`, the funnel stage and the PRODUCTS total, because there is one chat per (customer, trader) and one demo product per trader. This matches `build_funnel(interested=interests["customers"])`.
+- The views->interests rate follows the pattern of `funnel.overall_rate`: None when views are incomplete, then SKIP via `skip_missing_rollups`. This needed the one-line `is_view_derived` change, which the brief did not list.
+- The rate definitions were taken from `build_funnel`: `ratio(counts[b], counts[a])`. `ordering` is the distinct customers with orders in the window, as in the existing funnel expectations.
+- The module docstring did not mention the interest skip, so it is unchanged.
+- The new tests are pure: no database and no real seed. This also holds for the existing tests that need the seed (the first and last of the four); the new ones do not.
 
 DEVIATIONS:
---rollup calls compute_daily_stats(day) before run_bi_rollups(day). The context shows run_bi_rollups only marks existing BusinessDailyStats rows, so calling it alone may leave days uncovered. This means --rollup also writes whatever compute_daily_stats writes.
-Added the --seeded-at option, because seed timestamps depend on when the seed ran.
-view_event_id is not used: the expected counts do not need it.
+- The brief says trader-to-trader chats create no interest rows. The context does not settle it: `_seed_trader_chat` is not included (accounts/demo_commerce.py lines 231-250 are missing). Only the module docstring says trader chats have "start" and "reply" messages and no product message. I assumed no rows and counted none. If that helper passes a product to `start_conversation`, the first real run will show interest FAILs for traders with trader chats (t001 to t004, t006 at the test size), and that would be a finding.
+- The brief asks whether rollups use `first_opened_at` or `created_at`. The context shows `first_opened_at` in both `rollups._product_rows` and `metrics.interest_counts`. So `ProductDailyStats.interests` and the live count use the same day definition. No difference by design. The verifier only checks the live counts, and the per-day trend rollup is not verified.
+- The commerce timestamps make the order (base+10 min) and the interest (base) fall on the same UTC day, since base has zero minutes and the hour is at most 23. So `interests->orders` has no day-edge mismatch in the seed itself.
 
 TESTS:
-NOT RUN: the new test file (4 tests).
-NOT RUN: the analytics and accounts seed suites.
-NOT RUN: seed_demo followed by verify_demo_analytics --rollup (Docker and Postgres are not available to the applier).
+- NOT RUN: `py_compile` of both files, including by me.
+- NOT RUN: the three new tests (test_interests_in_window_counts_planned_customer_chats, test_expected_interest_keys_are_not_skipped, test_interest_rates), and the existing 4 tests.
+- NOT RUN: seed_demo followed by verify_demo_analytics --rollup. No metric result (PASS or FAIL) is known.
+- The new tests assume 12 customer chats per trader at 6x24. That follows from the formulas and is checked there by the parity rule, not by a run.
 
 CARRY-OVER:
-Interest metrics (overview, product rows, funnel stage and its two conversion rates) are SKIP. The supplied formulas do not say which chats create ConversationProductInterest rows. A later part should confirm this in accounts/demo_commerce.py and add the expectation.
-Any FAIL found on the first real run becomes a new part.
+- Run the FULL commands. Any interest FAIL becomes a new part, without fixing metrics here.
+- Update docs/progress/SD6.md (applier): the interest SKIP and the CARRY-OVER entry are resolved.
+- SD6 stays unverified until a real run with Docker and Postgres.
 
 RISKS:
-Assumption: compute_daily_stats can be called directly and creates a BusinessDailyStats row per business (its body is not fully in the context).
-Assumption: orders.services.compute_total(quantity, price) returns a Decimal, and analytics.utils.ratio accepts zero denominators as metrics.py implies.
-Assumption: sales currency is EGP, taken from the SD5 progress note.
-Assumption: each viewer's view is a single event, so unique views equal views.
-record_view_event may not keep an old occurred_at (EVENT_MAX_AGE_HOURS is 48). If so, view metrics can FAIL because of how the seed stored the events rather than because of metrics.py. Check this before assigning a fix.
-Without --seeded-at, running the check later than the seed (especially on another day) can cause false FAILs.
-The default period ends at default_date_to and may exclude seeded rows 30 days back. The notes show how many fall outside.
-The two __init__.py files are written as NEW because the context does not show them. If analytics/tests.py exists, the analytics/tests/ path could clash with it.
+- `_seed_customer_chat` stamps interest rows only when the conversation is new (`new_conv`). If a conversation existed before `--commerce` ran, its interest keeps the real creation time (default `timezone.now`). The expected count would then be too high and give a FAIL that comes from the seed order, not from metrics.py. Use `seed_demo --reset` for the real run.
+- `day_bounds` is not in the context. The verifier uses UTC dates in `_in_window`, as it already does for orders. If `day_bounds` uses another timezone, interests near midnight could mismatch.
+- `ratio` behaviour with a zero denominator is assumed to return None, as the earlier parts assumed. The tests use the same helper, so they would not catch a wrong assumption.
+- The test `test_expected_interest_keys_are_not_skipped` expects the views->interests rate to be a non-Skip value (possibly None) with a wide window. It does not assert a numeric value.
 
-APPLIER NOTE (2026-12-04): one Claude message (account 8, fresh chat); GPT analyst step skipped, brief written by the orchestrating agent; base part/SD5 (APPLIED, unverified). No hand edits to the patch. Claude said DONE; recorded PARTIAL because the interest metrics (overview interests, product rows interests, funnel interested stage and conversions) are SKIP: the seed formulas do not say which chats create interest rows. Both new Python files compile (py_compile); Docker, Postgres, pytest and the real run of verify_demo_analytics are NOT RUN. Not run means no analytics findings exist yet.
+APPLIER NOTE (2026-12-05): FOLLOW-UP SD6b (interest metrics) on branch part/SD6b, based on part/SD6 (APPLIED, unverified). One Claude message (account 3, eduvia.ai, fresh chat); GPT step skipped, brief by the orchestrating agent. ONE HAND EDIT TO THE PATCH FILE (not to code): edit #7 of the test file had an ANCHOR that skipped a blank line, so apply_edits refused it; I changed that anchor to the blank line. Original kept at handoff/SD6b_claude.orig.txt. Both files compile (py_compile). NOT RUN: the three new tests, the existing tests, the real seed plus verify_demo_analytics run (Docker, Postgres, Django not available here). Trader chats start without a product (checked in _seed_trader_chat), so they create no interest rows.
