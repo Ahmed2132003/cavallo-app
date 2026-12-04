@@ -165,6 +165,24 @@ def _delete_demo_owned_content(business_ids, user_ids):
         business_id__in=business_ids
     ).delete()
 
+    # ModerationQueue points at Post/Reel through a generic FK, so deleting the
+    # content does not remove its queue rows. Do it before the content goes,
+    # while the ids are still known (demo_media.delete_media runs later and
+    # would find nothing).
+    from django.contrib.contenttypes.models import ContentType
+    from moderation.models import ModerationQueue
+
+    for model in (Post, Reel):
+        ids = list(
+            model._base_manager.filter(business_id__in=business_ids).values_list(
+                "pk", flat=True
+            )
+        )
+        ModerationQueue.objects.filter(
+            content_type=ContentType.objects.get_for_model(model),
+            object_id__in=ids,
+        ).delete()
+
     Product._base_manager.filter(business_id__in=business_ids).delete()
     Post._base_manager.filter(business_id__in=business_ids).delete()
     Reel._base_manager.filter(business_id__in=business_ids).delete()
