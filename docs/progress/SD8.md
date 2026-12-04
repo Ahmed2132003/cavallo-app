@@ -52,3 +52,5 @@ RISKS:
 - The apply tool must handle the short ANCHOR lines (`        )`, `            )`) by matching them together with their unique BEFORE blocks.
 
 APPLIER NOTE (2026-12-05): one Claude message (account 4, codecreativity49, fresh chat); GPT analyst step skipped, brief written by the orchestrating agent; base part/SD7 (APPLIED, unverified). No hand edits to the patch. STATUS is PARTIAL because the staging commands in docs/DEMO_QA.md are not complete (see DEVIATIONS). Only py_compile was run here; Django, Docker and Postgres are not available.
+
+FOLLOW-UP (2026-12-05): the staging gap is closed. Section 4 of docs/DEMO_QA.md now has the exact staging start, migrate, status, logs and stop commands, the .env rules, deploy.sh and the P-104 local check, written by Claude from docker-compose.staging.yml, scripts/deploy/deploy.sh, config/settings/staging.py and .env.example (account 2, one message, no hand edits). NOT RUN: every staging command. Known doc/code mismatch left for a later part: .env.example says blank NUM_PROXIES is 0 but staging.py defaults to 1; OBJECT_STORAGE_ENDPOINT_URL is missing from .env.example. SD8 itself is still unverified.

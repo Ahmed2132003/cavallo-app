@@ -111,17 +111,127 @@ docker compose exec web pytest accounts/tests/test_seed_demo_all.py
 
 ## 4. Staging
 
-**Demo data is dev only.** `seed_demo` refuses to run when the settings module is prod, production or staging. There is no staging seed path.
+**Demo data is dev only.** `seed_demo` refuses to run when the settings module is prod, production or staging. There is no staging seed path. For demo QA, including a staging-like rehearsal, use the dev stack (sections 1 to 3).
 
-The staging stack is defined in `docker-compose.staging.yml` (db, redis, web, celery_worker, celery_beat, with resource limits). `STAGING_DEPLOYMENT_NOTES.md` records a local check of that stack: isolated compose project `scd-p104`, web on port 8010. The only command given there is this script, run from `D:\Cavallo\scd-backend`:
+VPS deployment is BLOCKED according to `STAGING_DEPLOYMENT_NOTES.md`: the VPS details and the domain are still open. Ports 8095, 5435 and 6381 above are the dev ports, not staging ports.
+
+### 4.1 What the staging stack is
+
+Defined in `docker-compose.staging.yml`, with settings `config.settings.staging`:
+
+- Services: `db` (Postgres 16), `redis` (Redis 7), `web` (daphne), `celery_worker` (`--concurrency=2`), `celery_beat`. Each has CPU, memory and swap limits.
+- No source bind mount. The image is built from the checked-out commit, so rebuild after changing code.
+- No MinIO. Media and backups use real object storage (`OBJECT_STORAGE_*`).
+- `web` is published only on `127.0.0.1:${WEB_HOST_PORT:-8000}`. `db` and `redis` publish no ports.
+
+### 4.2 The `.env` file
+
+Put `.env` next to `docker-compose.staging.yml`. Never commit it. `.env.example` shows most of the variable names.
+
+| Variable | Rule |
+|---|---|
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | Required. |
+| `SECRET_KEY` | Required. |
+| `ALLOWED_HOSTS` | Required. There is no default. |
+| `CORS_ALLOWED_ORIGINS` | Listed as required by the compose file. The settings fall back to an empty list. |
+| `DATABASE_URL` | Required. The host must be `db`, and the user, password and database must match the `POSTGRES_*` values. |
+| `REDIS_URL` | Required. The host must be `redis`. |
+| `OBJECT_STORAGE_*` | Required. Also set `OBJECT_STORAGE_ENDPOINT_URL` if the storage is not AWS S3 (this name is not in `.env.example`). |
+| `JWT_ACCESS_TTL_MINUTES` | Must be 15 or less, or the app refuses to start. |
+| `NUM_PROXIES` | Defaults to 1 in staging. Use 2 if Cloudflare is also in front of the VPS proxy. |
+| `WEB_HOST_PORT` | Optional. Defaults to 8000. |
+
+If you start from `.env.example`, change `NUM_PROXIES=0` to `1` (or `2`). A copied `0` overrides the staging default.
+
+Staging always sends email through SMTP, so fill in the `EMAIL_*` values from `.env.example` for password reset emails. `SENTRY_DSN` may stay empty, which disables Sentry.
+
+### 4.3 Manual commands
+
+**Warning:** the compose file sets no project name, so by default Docker Compose takes it from the folder name. Do not run these commands in a folder that also runs your dev stack: they can act on the dev containers and data. Use a separate checkout in a differently named folder, or add `-p <separate-name>` to every command.
+
+These commands are the same in PowerShell and in a Linux shell. Run them from the checkout that holds the staging `.env`.
+
+Build and start:
+
+```
+docker compose -f docker-compose.staging.yml up -d --build
+```
+
+Migrate (needed on a fresh database and after an update with new migrations):
+
+```
+docker compose -f docker-compose.staging.yml exec web python manage.py migrate --noinput
+```
+
+Status and logs:
+
+```
+docker compose -f docker-compose.staging.yml ps
+docker compose -f docker-compose.staging.yml logs web --tail 100
+docker compose -f docker-compose.staging.yml logs celery_worker --tail 100
+docker compose -f docker-compose.staging.yml logs celery_beat --tail 100
+```
+
+Stop (keeps the volumes):
+
+```
+docker compose -f docker-compose.staging.yml down
+```
+
+**Warning:** `down -v` also deletes the `postgres_data` and `celerybeat_data` volumes. This destroys the staging database.
+
+```
+docker compose -f docker-compose.staging.yml down -v
+```
+
+### 4.4 Updating with `deploy.sh`
+
+Prefer the script over the manual commands when updating the VPS, because it takes a database backup before it migrates. It is a bash script, run on the VPS from the repository checkout. Replace `<git-sha>` with the commit to deploy (7 to 40 lowercase hex characters):
+
+```bash
+bash scripts/deploy/deploy.sh staging <git-sha>
+```
+
+What it does, in order:
+
+1. Fetches from `origin` and checks out that commit (detached).
+2. Builds the images.
+3. Starts `db` and `redis` and waits for them.
+4. Backs up the database with `scripts/deploy/backup_db.sh`. It stops if no backup object key is reported.
+5. Runs migrations.
+6. Starts all services with `--remove-orphans` and prints their status.
+
+It refuses to run while another staging deploy holds the lock. The manual commands above take no backup.
+
+### 4.5 Health check
+
+Run `docker compose -f docker-compose.staging.yml ps`. All five services should be up, and `db` and `redis` should be healthy. The compose file defines no health check for `web`, `celery_worker` or `celery_beat`.
+
+No health URL is documented. The local P-104 check saw HTTP 404 on `/`, which shows only that the web server answers. Replace 8000 if you set `WEB_HOST_PORT`.
+
+Linux:
+
+```bash
+curl -i http://127.0.0.1:8000/
+```
+
+PowerShell:
+
+```powershell
+curl.exe -i http://127.0.0.1:8000/
+```
+
+A different status may mean, for example, that `127.0.0.1` is not in `ALLOWED_HOSTS`. This request was not verified here.
+
+### 4.6 Local resource-limit check (P-104)
+
+`STAGING_DEPLOYMENT_NOTES.md` records a local check of this stack: isolated compose project `scd-p104`, web on port 8010. The script is outside the repo. Run it from `D:\Cavallo\scd-backend`:
 
 ```powershell
 & D:\Cavallo\_scripts\p104_step2.ps1
 ```
 
-It is a resource-limit test. The script is outside the repo, and it removes the `scd-p104` containers and volumes when it ends, so it does not leave a staging server running.
-
-A manual start command, the staging env file and a permanent staging port are not verified here. Deployment to the VPS is marked BLOCKED in the staging notes. Ports 8095, 5435 and 6381 above are the dev ports.
+It is a resource-limit test, and it removes the `scd-p104` containers and volumes when it ends, so it does not leave a staging server running.
 
 ## 5. Demo credentials
 
@@ -167,7 +277,7 @@ Then check that featured traders come first among suggestions. Because demo user
 | Message or symptom | What to do |
 |---|---|
 | `No Plan with code='free'` | Run `docker compose exec web python manage.py migrate --noinput`, then seed again. |
-| `ffmpeg not found` | ffmpeg is only needed when `scripts/demo_assets/demo_reel.mp4` is missing. Restore that file from git, or install ffmpeg in the image (untested here). |
+| `ffmpeg not found` | The Dockerfile installs ffmpeg, so this means the image is stale. Rebuild: `docker compose up -d --build`. |
 | `Pillow is not installed` | Rebuild: `docker compose up -d --build`. |
 | `seed_demo refuses to run on ...` | You are on prod or staging settings. Use the dev compose stack. |
 | `No demo traders found` | Seed first, then run the verifier. |
