@@ -1465,6 +1465,9 @@ class TestShareViewStructure:
         assert "get_or_create" not in source
 
     def test_view_uses_atomic_f_increment(self):
-        source = inspect.getsource(ShareCreateView.post)
+        # SD4 moved the create path into social.services.share_object.
+        from social.services import share_object
+
+        source = inspect.getsource(share_object)
         assert "transaction.atomic" in source
         assert 'F("shares_count")' in source

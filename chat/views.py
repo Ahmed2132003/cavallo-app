@@ -30,6 +30,7 @@ from chat.serializers import (
     FollowedBusinessSerializer,
     MessageSerializer,
 )
+from chat.services import start_conversation
 from chat.tasks import notify_offline_recipient
 from core.pagination import StandardCursorPagination
 from social.models import Follow
@@ -184,46 +185,12 @@ class ConversationStartView(APIView):
                     status=status.HTTP_404_NOT_FOUND,
                 )
 
-        existing = (
-            Conversation.objects.filter(participants__user=request.user)
-            .filter(participants__user=recipient)
-            .distinct()
-            .first()
+        conversation, created = start_conversation(
+            user=request.user, recipient=recipient, product=product
         )
-        if existing is not None:
-            if product is not None:
-                record_product_interest(
-                    conversation=existing,
-                    customer=request.user,
-                    product=product,
-                    source=ConversationProductInterest.Source.CONVERSATION_START,
-                    touch=True,
-                )
-            return Response(
-                ConversationSerializer(existing).data,
-                status=status.HTTP_200_OK,
-            )
-
-        with transaction.atomic():
-            conversation = Conversation.objects.create()
-            ConversationParticipant.objects.create(
-                conversation=conversation, user=request.user
-            )
-            ConversationParticipant.objects.create(
-                conversation=conversation, user=recipient
-            )
-            if product is not None:
-                record_product_interest(
-                    conversation=conversation,
-                    customer=request.user,
-                    product=product,
-                    source=ConversationProductInterest.Source.CONVERSATION_START,
-                    touch=True,
-                )
-
         return Response(
             ConversationSerializer(conversation).data,
-            status=status.HTTP_201_CREATED,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
 

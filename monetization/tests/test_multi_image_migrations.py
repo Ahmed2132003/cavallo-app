@@ -16,7 +16,11 @@ from django.utils import timezone
 from businesses.services import create_business_profile
 from categories.models import Category
 
-pytestmark = pytest.mark.django_db(transaction=True, serialized_rollback=True)
+# No serialized_rollback: it deserializes the session-start snapshot, which
+# collides on django_content_type when any earlier transactional test has
+# already flushed and re-run post_migrate (full-suite order). Plain
+# transaction=True is what the rest of the suite uses.
+pytestmark = pytest.mark.django_db(transaction=True)
 
 PRODUCTS_BEFORE = [("products", "0004_alter_product_search_vector")]
 PRODUCTS_AFTER = [("products", "0005_productimage")]

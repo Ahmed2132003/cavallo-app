@@ -28,6 +28,17 @@ import pytest
 from categories.models import Category
 from content.models import Post, Reel
 from feed.services import get_discover_feed, get_home_feed
+
+
+@pytest.fixture(autouse=True)
+def _pin_feed_ranking_settings(settings):
+    """These tests use fixed 2026-01-01 timestamps and assert pure
+    recency/boost order. Pin the settings that otherwise depend on today's
+    date: no following-freshness window (else followed content older than
+    FEED_FOLLOWING_FRESH_DAYS drops to the last tier) and no wrap-around
+    (else pagination never ends). Same pins as feed/tests/conftest.py."""
+    settings.FEED_FOLLOWING_FRESH_DAYS = None
+    settings.FEED_WRAP_AROUND = False
 from feed.tests.helpers import make_business, make_customer, make_post, make_reel, ts
 from monetization.models import FeaturedSubscription, Plan
 from monetization.services import activate_subscription, deactivate_subscriptions
