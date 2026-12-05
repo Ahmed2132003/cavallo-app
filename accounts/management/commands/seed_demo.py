@@ -3,7 +3,7 @@ SD1 - seed_demo: deterministic, namespaced demo traders and customers.
 
     python manage.py seed_demo [--reset] [--traders 100] [--customers 100]
                                [--verify] [--password-file PATH]
-                               [--media] [--engagement]
+                               [--media] [--engagement] [--commerce] [--all]
 
 Scope: users, BusinessProfile / CustomerProfile and the Free plan. With
 --media each trader also gets a product, a post and a reel
@@ -12,6 +12,9 @@ and every trader follows every demo trader (never itself), created through
 social.services.follow_business so counters and notifications stay real.
 SD4: --engagement (needs --media) adds likes, comments, saves, shares and
 views; the formulas are documented in accounts/demo_engagement.py.
+SD8: --all runs --media --engagement --commerce --verify, then the
+verify_demo_feed and verify_demo_analytics --rollup commands, and fails if
+either one reports a FAIL (docs/DEMO_QA.md).
 
 * Namespace: usernames demo_t001.. / demo_c001.., emails
   <username>@demo.cavallo.test. Only rows matching BOTH are ever reset.
@@ -30,8 +33,29 @@ views; the formulas are documented in accounts/demo_engagement.py.
 
 import os
 import random
+import re
 import secrets
+from io import StringIO
 from pathlib import Path
+
+
+def parse_summary(text):
+    """Return (passed, failed, skipped) from the last SUMMARY line, or None."""
+    found = re.findall(
+        r"^SUMMARY:[ \t]*(\d+)[ \t]+PASS,[ \t]*(\d+)[ \t]+FAIL,[ \t]*(\d+)[ \t]+SKIP[ \t\r]*$",
+        text,
+        flags=re.MULTILINE,
+    )
+    if not found:
+        return None
+    return tuple(int(value) for value in found[-1])
+
+
+def run_verifier(name, buffer_out, *args):
+    """Run a verifier management command, writing its stdout into buffer_out."""
+    from django.core.management import call_command
+
+    call_command(name, *args, stdout=buffer_out)
 
 import phonenumbers
 from django.conf import settings
@@ -427,6 +451,14 @@ class Command(BaseCommand):
             help="Also seed chats and orders between traders and customers (needs --media).",
         )
         parser.add_argument(
+            "--all",
+            action="store_true",
+            help=(
+                "Run the full demo seed: --media --engagement --commerce --verify, "
+                "then verify_demo_feed and verify_demo_analytics."
+            ),
+        )
+        parser.add_argument(
             "--password-file",
             default="",
             help=f"Where the demo password is saved (default <BASE_DIR>/{DEFAULT_PASSWORD_FILE}).",
@@ -437,8 +469,13 @@ class Command(BaseCommand):
             raise CommandError(
                 f"seed_demo refuses to run on {settings.SETTINGS_MODULE}."
             )
+        from django.utils import timezone as django_timezone
+
         from accounts import demo_commerce
 
+        if options["all"]:
+            for flag in ("media", "engagement", "commerce", "verify"):
+                options[flag] = True
         traders, customers = options["traders"], options["customers"]
         if options["engagement"] and not options["media"]:
             raise CommandError("--engagement requires --media.")
@@ -462,6 +499,7 @@ class Command(BaseCommand):
         password, is_new = self._resolve_password(pw_path)
         hashed = make_password(password)
 
+        seeded_at = django_timezone.now()
         with transaction.atomic():
             if options["reset"]:
                 # Orders PROTECT demo customers/products/messages: delete first.
@@ -525,6 +563,39 @@ class Command(BaseCommand):
                 shown = "\n".join(problems[:20])
                 raise CommandError(f"Verification failed ({len(problems)} problems):\n{shown}")
             self.stdout.write("Verification OK.")
+
+        if options["all"]:
+            self._run_verifiers(traders, customers, seeded_at)
+
+    def _run_verifiers(self, traders, customers, seeded_at):
+        if traders < 1 or customers < 1:
+            self.stdout.write("Verifiers skipped: need at least 1 trader and 1 customer.")
+            return
+        self.stdout.write(f"Seeded at {seeded_at.isoformat()}")
+        size = ("--traders", str(traders), "--customers", str(customers))
+        checks = (
+            ("feed", "verify_demo_feed", size),
+            (
+                "analytics",
+                "verify_demo_analytics",
+                ("--rollup", *size, "--seeded-at", seeded_at.isoformat()),
+            ),
+        )
+        totals = []
+        for label, name, args in checks:
+            buf = StringIO()
+            run_verifier(name, buf, *args)
+            output = buf.getvalue()
+            self.stdout.write(output)
+            summary = parse_summary(output)
+            if summary is None:
+                raise CommandError(f"{name} printed no SUMMARY line; FAIL count unknown.")
+            passed, failed, skipped = summary
+            if failed > 0:
+                raise CommandError(f"{name} reported {failed} FAIL (see its table above).")
+            totals.append(f"{label} {passed} PASS/{failed} FAIL/{skipped} SKIP")
+        self.stdout.write(f"Demo verification: {', '.join(totals)}")
+        self.stdout.write("Demo seed complete and verified.")
 
     def _resolve_password(self, path):
         if path.is_file():

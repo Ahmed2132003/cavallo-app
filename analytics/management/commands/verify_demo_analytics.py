@@ -31,10 +31,13 @@ from analytics.tasks import compute_daily_stats
 from analytics.utils import ratio
 from businesses.models import BusinessProfile
 from orders.services import compute_total
+from products.models import Product
 
 SEED_SPAN_DAYS = 30
 MIN_SAMPLE = 5
-CURRENCY = "EGP"  # order_plan() has no currency; SD5 progress records EGP totals.
+# Fallback only. The seed gives every trader its own product currency, so
+# the expected sales strings come from trader_currency(), not this constant.
+CURRENCY = "EGP"
 
 OVERVIEW = "build_overview"
 FUNNEL = "build_funnel"
@@ -83,6 +86,23 @@ def _values_text(per_currency):
 
 def _in_window(stamp, date_from, date_to):
     return date_from <= stamp.astimezone(dt_timezone.utc).date() <= date_to
+
+
+def trader_currency(business):
+    """The currency this trader's demo products, and so its orders, carry.
+
+    demo_media._seed_product sets Product.currency from the trader's country
+    (EG/SA/AE/JO), orders copy the product currency, and analytics.metrics
+    groups sales by the order currency. Read it back from the seeded product
+    instead of assuming one market's currency.
+    """
+    currency = (
+        Product.objects.filter(business=business)
+        .order_by("pk")
+        .values_list("currency", flat=True)
+        .first()
+    )
+    return currency or CURRENCY
 
 
 def engagement_in_window(j, traders, customers, date_from, date_to, now):
@@ -137,7 +157,14 @@ def interests_in_window(j, traders, customers, date_from, date_to, now):
 
 
 def expected_for_trader(
-    j, traders, customers, date_from, date_to, now, views_complete=True
+    j,
+    traders,
+    customers,
+    date_from,
+    date_to,
+    now,
+    views_complete=True,
+    currency=CURRENCY,
 ):
     """{(metric, function): expected value or Skip}."""
     eng = engagement_in_window(j, traders, customers, date_from, date_to, now)
@@ -160,7 +187,7 @@ def expected_for_trader(
     }
     units = sum(o[1] for o in sold)
     value = sum((o[2] for o in sold), Decimal("0"))
-    sales = {CURRENCY: (value, len(sold), units)} if sold else {}
+    sales = {currency: (value, len(sold), units)} if sold else {}
 
     # One view event per viewer per item, so unique views equal views.
     views = {
@@ -190,7 +217,7 @@ def expected_for_trader(
     exp[("orders", PRODUCTS)] = len(orders)
     exp[("sold_orders", PRODUCTS)] = len(sold)
     exp[("units", PRODUCTS)] = units
-    exp[("sales", PRODUCTS)] = _values_text({CURRENCY: value} if sold else {})
+    exp[("sales", PRODUCTS)] = _values_text({currency: value} if sold else {})
 
     exp[("orders", ORDERS)] = len(orders)
     for status in C.ALL_ORDER_STATUSES:
@@ -466,7 +493,14 @@ class Command(BaseCommand):
             date_from = date_to - timedelta(days=days - 1)
             cov = metrics.rollup_coverage(business, date_from, date_to)
             expected = expected_for_trader(
-                j, traders, customers, date_from, date_to, now, cov["views_complete"]
+                j,
+                traders,
+                customers,
+                date_from,
+                date_to,
+                now,
+                cov["views_complete"],
+                currency=trader_currency(business),
             )
             expected = skip_missing_rollups(expected, cov)
             for r in compare(expected, actual_for_trader(business, date_from, date_to)):
