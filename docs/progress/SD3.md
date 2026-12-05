@@ -46,3 +46,9 @@ RISKS:
 - The test `test_verify_detects_self_follow` uses `trader.business_profile`. I took that related name from the existing `select_related("business_profile…")` in `verify_demo`.
 - The service tests create a `BusinessProfile` without a category, as the SD1 reset test does. If a signal needs more than the free plan, they will fail at setup.
 - The context was LF-normalised and the real files for `social/*` are CRLF. The applier must preserve each file's EOL.
+
+POST-RUN FIX (after the Windows run; commit 7449cbe on part/SD3):
+- `seed_demo --reset` raised ProtectedError on `BusinessProfile.delete()`. Cause: `reset_demo()` (SD1, commit 87722fa) deletes profiles before the rows that PROTECT them (Product, Post, Reel, Story, Order, chat.ConversationProductInterest, analytics events). Not introduced by SD3; it only appears once demo content exists, which SD3's content step makes normal.
+- `reset_demo()` now calls `_delete_demo_owned_content(business_ids, user_ids)` first. It deletes demo-owned OrderEvent, Order, ConversationProductInterest, ProductViewEvent, ContentViewEvent, ExternalContentMetricSnapshot, then Product, Post, Reel, Story, all through querysets so OrderEvent's per-instance delete() override is bypassed.
+- New test `test_reset_deletes_demo_products_before_the_profile`: seeds the population, gives demo_t001 a Product, keeps a real user's product, resets, asserts demo rows gone and the real ones survive. Fails without the fix (ProtectedError), passes with it.
+- Tests after the fix on Linux, Postgres 14: 4 reset tests passed, 12 fast tests passed, 11 follow/verify tests passed. The 8 heavy seeding tests passed in the earlier full run (35 passed) and were not re-run to completion, because the sandbox caps a single command at about two minutes. Windows re-run is Ahmed's.

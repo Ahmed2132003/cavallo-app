@@ -66,7 +66,9 @@ def _client_for(user):
 
 
 def _parse(value):
-    return datetime.fromisoformat(value)
+    # DRF renders UTC as "...Z"; datetime.fromisoformat() only accepts the
+    # "Z" suffix from Python 3.11 on.
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def test_new_business_is_not_featured_and_has_no_expiry():
