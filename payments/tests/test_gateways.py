@@ -11,7 +11,6 @@ tested against itself.
 import hashlib
 import hmac
 import json
-from urllib.parse import quote
 
 import pytest
 import responses
@@ -128,11 +127,12 @@ class TestInitiatePayment:
         assert body["order"] == f"payments-sub-{sub.pk}"
         assert body["customer"]["reference"] == f"payments-sub-{sub.pk}"
         assert body["expireAt"]
-        # Documented as URI-encoded inside the body.
-        assert body["merchantRedirect"] == quote(
-            "https://app.example.com/pay/done", safe=""
+        # Both URLs go verbatim: Kashier validates them as URLs and rejects
+        # the percent-encoded form ("merchantRedirect" must be a valid URL).
+        assert body["merchantRedirect"] == "https://app.example.com/pay/done"
+        assert body["serverWebhook"] == (
+            "https://api.example.com/api/v1/payments/webhook/kashier/"
         )
-        assert body["serverWebhook"].endswith("/webhook/kashier/")
 
     @responses.activate
     def test_each_attempt_uses_its_own_order_reference(self, kashier):

@@ -158,9 +158,12 @@ class KashierGateway(PaymentGateway):
             "saveCard": "hidden",
         }
         if settings.KASHIER_REDIRECT_URL:
-            # Documented as URI-encoded in the body.
-            body["merchantRedirect"] = quote(settings.KASHIER_REDIRECT_URL, safe="")
+            # Verbatim, never percent-encoded: Kashier validates this field as
+            # a URL and rejects the encoded form with
+            # '"merchantRedirect" must be a valid URL' (HTTP 400).
+            body["merchantRedirect"] = settings.KASHIER_REDIRECT_URL
         if settings.KASHIER_WEBHOOK_URL:
+            # Same URL validation applies, so this goes verbatim too.
             body["serverWebhook"] = settings.KASHIER_WEBHOOK_URL
         return body
 
