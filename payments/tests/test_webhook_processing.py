@@ -36,7 +36,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def configured(settings):
-    settings.PAYMOB_WEBHOOK_SECRET = SECRET
+    settings.KASHIER_PAYMENT_API_KEY = SECRET
     return settings
 
 
@@ -163,7 +163,7 @@ class TestNotASuccessfulPayment:
         make_pending_payment()
         before = db_snapshot()
         payload = build_payload()
-        payload["obj"][flag] = True
+        payload["data"]["status"] = flag.replace("is_", "").upper()
 
         response = post_webhook(client, payload)
 
@@ -172,7 +172,7 @@ class TestNotASuccessfulPayment:
         activate_spy.assert_not_called()
 
     @pytest.mark.parametrize(
-        "field,value", [("amount_cents", 100), ("currency", "USD")]
+        "field,value", [("amount", "1.00"), ("currency", "USD")]
     )
     def test_amount_or_currency_mismatch_is_not_activated(
         self, client, activate_spy, field, value
@@ -180,7 +180,7 @@ class TestNotASuccessfulPayment:
         make_pending_payment()
         before = db_snapshot()
         payload = build_payload()
-        payload["obj"][field] = value
+        payload["data"][field] = value
 
         response = post_webhook(client, payload)
 

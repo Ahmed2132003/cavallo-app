@@ -1,9 +1,14 @@
 """
-BE-07: storage-plan checkout over Paymob (via the PaymentGateway interface).
+BE-07: storage-plan checkout over the configured gateway (Kashier, Part
+KASH1) via the PaymentGateway interface.
 
 POST /api/v1/payments/subscriptions/checkout/
      body {"plan": "<plan code>", "gb": <number, custom plan only>}
-  -> 201 {"payment_id", "checkout_url", "amount_egp"}
+  -> 201 {"payment_id", "checkout_url", "amount_egp",
+          "session_id", "gateway"}
+     checkout_url is the gateway-hosted page (Kashier: sessionUrl);
+     session_id and gateway are ADDITIVE (Part KASH1) - the existing
+     mobile build only reads payment_id + checkout_url.
 GET  /api/v1/payments/subscriptions/checkout/<payment_id>/status/
   -> 200 {"payment_id", "status", "plan", "gb", "amount_egp"}
 
@@ -25,6 +30,7 @@ from rest_framework.views import APIView
 
 from monetization.lifecycle import PurchaseBlocked, check_purchase_allowed
 from monetization.permissions import IsBusinessAccount
+from payments.gateways import get_gateway
 from payments.gateways.base import PaymentGatewayError
 from payments.initiate_views import PaymentServiceUnavailable
 from payments.models import KIND_STORAGE, Subscription
@@ -91,6 +97,10 @@ class SubscriptionCheckoutView(APIView):
                 "payment_id": payment.pk,
                 "checkout_url": checkout_url,
                 "amount_egp": str(quote.amount),
+                # Part KASH1: additive fields, never a replacement for the
+                # two above (the current mobile build reads only those).
+                "session_id": payment.gateway_reference,
+                "gateway": get_gateway().name,
             },
             status=status.HTTP_201_CREATED,
         )

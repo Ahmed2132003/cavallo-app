@@ -18,49 +18,47 @@ from payments.tests.fake_gateway import FakeGateway
 
 pytestmark = pytest.mark.django_db
 
-INTENTION_URL = "https://accept.paymob.com/v1/intention/"
-INTENTION_RESPONSE = {
-    "id": "pi_test_0001",
-    "intention_order_id": 4778239,
-    "client_secret": "egy_csk_test_abc123",
-    "status": "intended",
+SESSIONS_URL = "https://test-api.kashier.io/v3/payment/sessions"
+SESSION_RESPONSE = {
+    "status": "CREATED",
+    "_id": "session-0001",
+    "sessionUrl": "https://test-api.kashier.io/pay/session-0001",
 }
 
 
 @pytest.fixture
-def paymob_settings(settings):
-    settings.PAYMOB_SECRET_KEY = "egy_sk_test_secret"
-    settings.PAYMOB_PUBLIC_KEY = "egy_pk_test_public"
-    settings.PAYMOB_INTEGRATION_ID = "123456"
-    settings.PAYMOB_WEBHOOK_SECRET = "test-hmac-secret"
-    settings.PAYMOB_BASE_URL = "https://accept.paymob.com"
-    settings.PAYMOB_CHECKOUT_BASE_URL = "https://eg.checkout.paymob.com/"
-    settings.PAYMOB_NOTIFICATION_URL = ""
-    settings.PAYMOB_REDIRECTION_URL = ""
-    settings.PAYMOB_TIMEOUT_SECONDS = 5
+def kashier_settings(settings):
+    settings.KASHIER_MID = "MID-TEST-0001"
+    settings.KASHIER_PAYMENT_API_KEY = "test-payment-api-key"
+    settings.KASHIER_SECRET_KEY = "test-secret-key"
+    settings.KASHIER_BASE_URL = "https://test-api.kashier.io"
+    settings.KASHIER_WEBHOOK_URL = ""
+    settings.KASHIER_REDIRECT_URL = ""
+    settings.KASHIER_TIMEOUT_SECONDS = 5
+    settings.KASHIER_SESSION_TTL_MINUTES = 30
+    settings.KASHIER_MAX_FAILURE_ATTEMPTS = 3
+    settings.KASHIER_DISPLAY_LANGUAGE = "ar"
+    settings.KASHIER_ALLOWED_METHODS = "card,wallet"
     return settings
 
 
-class TestWithMockedPaymob:
+class TestWithMockedKashier:
     @responses.activate
-    def test_creates_pending_rows_and_returns_payment_url(self, paymob_settings):
+    def test_creates_pending_rows_and_returns_payment_url(self, kashier_settings):
         responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
+            responses.POST, SESSIONS_URL, json=SESSION_RESPONSE, status=200
         )
         business = make_business()
         plan = make_plan(price="250.00", currency="EGP")
 
         url = initiate_subscription_payment(business, plan)
 
-        assert url == (
-            "https://eg.checkout.paymob.com/"
-            "?publicKey=egy_pk_test_public&clientSecret=egy_csk_test_abc123"
-        )
+        assert url == "https://test-api.kashier.io/pay/session-0001"
         sub = Subscription.objects.get()
         assert sub.status == "pending"
         assert sub.business == business
         assert sub.plan == plan
-        assert sub.gateway_reference == "4778239"
+        assert sub.gateway_reference == "session-0001"  # the session id
         txn = Transaction.objects.get()
         assert txn.subscription == sub
         assert txn.status == "pending"
@@ -69,11 +67,12 @@ class TestWithMockedPaymob:
         assert txn.currency == "EGP"
         # The gateway saw this payments.Subscription's reference.
         body = json.loads(responses.calls[0].request.body)
-        assert body["special_reference"] == f"payments-sub-{sub.pk}"
+        assert body["order"] == f"payments-sub-{sub.pk}"
+        assert body["amount"] == "250.00"
 
     @responses.activate
-    def test_http_error_marks_rows_failed_and_reraises(self, paymob_settings):
-        responses.add(responses.POST, INTENTION_URL, json={"detail": "x"}, status=500)
+    def test_http_error_marks_rows_failed_and_reraises(self, kashier_settings):
+        responses.add(responses.POST, SESSIONS_URL, json={"detail": "x"}, status=500)
         with pytest.raises(PaymentGatewayError):
             initiate_subscription_payment(make_business(), make_plan())
         sub = Subscription.objects.get()
@@ -84,9 +83,9 @@ class TestWithMockedPaymob:
 
     @responses.activate
     def test_default_unconfigured_state_fails_cleanly(self, settings):
-        settings.PAYMOB_SECRET_KEY = ""
-        settings.PAYMOB_PUBLIC_KEY = ""
-        settings.PAYMOB_INTEGRATION_ID = ""
+        settings.KASHIER_MID = ""
+        settings.KASHIER_PAYMENT_API_KEY = ""
+        settings.KASHIER_SECRET_KEY = ""
         with pytest.raises(PaymentGatewayError, match="not configured"):
             initiate_subscription_payment(make_business(), make_plan())
         assert len(responses.calls) == 0
@@ -108,11 +107,11 @@ class TestGatewayIsSwappable:
 
     @responses.activate
     def test_fake_gateway_selected_by_setting_only(self, settings):
-        # No injection, no Paymob settings: only PAYMENT_GATEWAY changes.
+        # No injection, no Kashier settings: only PAYMENT_GATEWAY changes.
         settings.PAYMENT_GATEWAY = "payments.tests.fake_gateway.FakeGateway"
         url = initiate_subscription_payment(make_business(), make_plan())
         assert url.startswith("https://fake-pay.example/checkout/")
-        assert len(responses.calls) == 0  # nothing Paymob-shaped happened
+        assert len(responses.calls) == 0  # nothing provider-shaped happened
 
     def test_bad_gateway_result_is_a_failure(self):
         class BrokenGateway(FakeGateway):
@@ -134,6 +133,7 @@ class TestGatewayIsSwappable:
                 imported.add(node.module or "")
             elif isinstance(node, ast.Import):
                 imported.update(alias.name for alias in node.names)
+        assert "payments.gateways.kashier" not in imported
         assert "payments.gateways.paymob" not in imported
         assert not any(name.startswith("monetization") for name in imported)
 

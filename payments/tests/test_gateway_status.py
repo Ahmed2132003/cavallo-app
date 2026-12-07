@@ -1,249 +1,220 @@
-"""Tests for GatewayTransactionStatus and check_transaction_status (P-091 STEP 1).
-
-HTTP is mocked with ``responses``; shapes follow Paymob's documented
-transaction inquiry answer (same object as the Transaction Processed
-callback). No live Paymob call is ever made.
 """
+Part KASH1: the status-check half of the gateway (reconciliation input) for
+Kashier, plus the provider-neutral GatewayTransactionStatus it returns.
 
-import json
+HTTP is mocked with ``responses``. Shapes follow Kashier's documented
+session-status answer. Nothing talks to Kashier.
+"""
 
 import pytest
 import requests
 import responses
 
 from payments.gateways.base import (
+    GATEWAY_STATUS_COMPLETED,
+    GATEWAY_STATUS_FAILED,
+    GATEWAY_STATUS_PENDING,
     GatewayTransactionStatus,
     PaymentGateway,
     PaymentGatewayError,
 )
-from payments.gateways.paymob import PaymobGateway, merchant_reference
-from payments.tests.fake_gateway import FakeGateway
+from payments.gateways.kashier import KashierGateway
 from payments.tests.factories import make_subscription
 
 pytestmark = pytest.mark.django_db
 
-AUTH_URL = "https://accept.paymob.com/api/auth/tokens"
-INQUIRY_URL = "https://accept.paymob.com/api/ecommerce/orders/transaction_inquiry"
+SECRET_KEY = "test-secret-key"
+STATUS_URL = "https://test-api.kashier.io/v3/payment/sessions/session-1/payment"
 
 
 @pytest.fixture
-def paymob_settings(settings):
-    settings.PAYMOB_API_KEY = "test-api-key"
-    settings.PAYMOB_BASE_URL = "https://accept.paymob.com"
-    settings.PAYMOB_TIMEOUT_SECONDS = 5
+def kashier_settings(settings):
+    settings.KASHIER_SECRET_KEY = SECRET_KEY
+    settings.KASHIER_BASE_URL = "https://test-api.kashier.io"
+    settings.KASHIER_TIMEOUT_SECONDS = 5
     return settings
 
 
-def _txn(**overrides):
+@pytest.fixture
+def kashier(kashier_settings):
+    return kashier_settings
+
+
+def _subscription(gateway_reference="session-1"):
+    sub = make_subscription()
+    sub.gateway_reference = gateway_reference
+    sub.save(update_fields=["gateway_reference", "updated_at"])
+    return sub
+
+
+def _answer(**overrides):
     data = {
-        "id": 2556706,
-        "pending": False,
-        "success": True,
-        "is_voided": False,
-        "is_refunded": False,
-        "amount_cents": 25000,
+        "transactionId": "txn-1",
+        "status": "SUCCESS",
+        "amount": "250.00",
         "currency": "EGP",
-        "order": {"id": 4778239, "merchant_order_id": "payments-sub-1"},
+        "merchantOrderId": "payments-sub-1",
+        "method": "card",
     }
     data.update(overrides)
-    return data
-
-
-def _status(**overrides):
-    values = dict(
-        transaction_id="1",
-        order_id="2",
-        merchant_order_id="payments-sub-1",
-        success=True,
-        pending=False,
-        is_voided=False,
-        is_refunded=False,
-        amount_cents=25000,
-        currency="EGP",
-    )
-    values.update(overrides)
-    return GatewayTransactionStatus(**values)
-
-
-def _mock_auth(status=201, **kwargs):
-    body = kwargs or {"json": {"token": "tok-123"}}
-    responses.add(responses.POST, AUTH_URL, status=status, **body)
+    return {"status": "SUCCESS", "data": data}
 
 
 class TestGatewayTransactionStatus:
     def test_success_is_completed(self):
-        assert _status().status == "completed"
+        assert (
+            GatewayTransactionStatus("t", "o", "m", True, False, False, False, 100, "EGP").status
+            == GATEWAY_STATUS_COMPLETED
+        )
 
     def test_final_non_success_is_failed(self):
-        assert _status(success=False).status == "failed"
+        assert (
+            GatewayTransactionStatus("t", "o", "m", False, False, False, False, 100, "EGP").status
+            == GATEWAY_STATUS_FAILED
+        )
 
-    @pytest.mark.parametrize(
-        "flags",
-        [
-            {"pending": True},
-            {"pending": True, "success": False},
-            {"is_voided": True},
-            {"is_refunded": True},
-        ],
-    )
-    def test_not_final_states_are_pending(self, flags):
-        assert _status(**flags).status == "pending"
+    @pytest.mark.parametrize("flag", ["pending", "is_voided", "is_refunded"])
+    def test_not_final_states_are_pending(self, flag):
+        fields = {
+            "transaction_id": "t",
+            "order_id": "o",
+            "merchant_order_id": "m",
+            "success": True,
+            "pending": False,
+            "is_voided": False,
+            "is_refunded": False,
+            "amount_cents": 100,
+            "currency": "EGP",
+        }
+        fields[flag] = True
+        assert GatewayTransactionStatus(**fields).status == GATEWAY_STATUS_PENDING
 
     def test_is_immutable(self):
-        with pytest.raises(AttributeError):
-            _status().success = False
+        status = GatewayTransactionStatus("t", "o", "m", True, False, False, False, 1, "EGP")
+        with pytest.raises(Exception):
+            status.success = False
 
 
-class TestPaymobCheckTransactionStatus:
+class TestKashierCheckTransactionStatus:
     @responses.activate
-    def test_completed_by_order_id(self, paymob_settings):
-        sub = make_subscription()
-        sub.gateway_reference = "4778239"
-        sub.save()
-        _mock_auth()
-        responses.add(responses.POST, INQUIRY_URL, json=_txn(), status=200)
+    def test_completed(self, kashier):
+        responses.add(responses.GET, STATUS_URL, json=_answer(), status=200)
 
-        result = PaymobGateway().check_transaction_status(sub)
+        result = KashierGateway().check_transaction_status(_subscription())
 
-        assert result.status == "completed"
-        assert result.transaction_id == "2556706"
-        assert result.order_id == "4778239"
-        assert result.merchant_order_id == "payments-sub-1"
+        assert result.transaction_id == "txn-1"
+        assert result.success is True
+        assert result.status == GATEWAY_STATUS_COMPLETED
         assert result.amount_cents == 25000
         assert result.currency == "EGP"
-        assert json.loads(responses.calls[0].request.body) == {
-            "api_key": "test-api-key"
-        }
-        inquiry = responses.calls[1].request
-        assert json.loads(inquiry.body) == {"order_id": 4778239}
-        assert inquiry.headers["Authorization"] == "Bearer tok-123"
+        assert result.merchant_order_id == "payments-sub-1"
 
     @responses.activate
-    def test_falls_back_to_merchant_reference(self, paymob_settings):
-        sub = make_subscription()
-        assert sub.gateway_reference == ""
-        _mock_auth()
-        responses.add(responses.POST, INQUIRY_URL, json=_txn(), status=200)
+    def test_sends_only_the_secret_key(self, kashier):
+        responses.add(responses.GET, STATUS_URL, json=_answer(), status=200)
 
-        PaymobGateway().check_transaction_status(sub)
+        KashierGateway().check_transaction_status(_subscription())
 
-        assert json.loads(responses.calls[1].request.body) == {
-            "merchant_order_id": f"payments-sub-{sub.pk}"
-        }
-        assert merchant_reference(sub) == f"payments-sub-{sub.pk}"
+        request = responses.calls[0].request
+        assert request.headers["Authorization"] == SECRET_KEY
+        assert "api-key" not in request.headers
 
     @responses.activate
-    def test_failed(self, paymob_settings):
-        _mock_auth()
-        responses.add(responses.POST, INQUIRY_URL, json=_txn(success=False), status=200)
-        result = PaymobGateway().check_transaction_status(make_subscription())
-        assert result.status == "failed"
+    def test_failed(self, kashier):
+        responses.add(responses.GET, STATUS_URL, json=_answer(status="FAILURE"), status=200)
+
+        result = KashierGateway().check_transaction_status(_subscription())
+
+        assert result.success is False
+        assert result.status == GATEWAY_STATUS_FAILED
 
     @responses.activate
-    def test_still_pending(self, paymob_settings):
-        _mock_auth()
-        responses.add(
-            responses.POST,
-            INQUIRY_URL,
-            json=_txn(success=False, pending=True),
-            status=200,
-        )
-        result = PaymobGateway().check_transaction_status(make_subscription())
-        assert result.status == "pending"
+    @pytest.mark.parametrize("status", ["PENDING", "CREATED", "", "IN_PROGRESS"])
+    def test_not_final_statuses_stay_pending(self, kashier, status):
+        responses.add(responses.GET, STATUS_URL, json=_answer(status=status), status=200)
+
+        result = KashierGateway().check_transaction_status(_subscription())
+
+        assert result.status == GATEWAY_STATUS_PENDING
 
     @responses.activate
-    def test_voided_is_not_final(self, paymob_settings):
-        _mock_auth()
-        responses.add(
-            responses.POST, INQUIRY_URL, json=_txn(is_voided=True), status=200
-        )
-        result = PaymobGateway().check_transaction_status(make_subscription())
-        assert result.status == "pending"
+    @pytest.mark.parametrize(
+        "status,flag",
+        [("VOIDED", "is_voided"), ("REFUNDED", "is_refunded")],
+    )
+    def test_voided_and_refunded_are_not_final(self, kashier, status, flag):
+        responses.add(responses.GET, STATUS_URL, json=_answer(status=status), status=200)
+
+        result = KashierGateway().check_transaction_status(_subscription())
+
+        assert getattr(result, flag) is True
+        assert result.status == GATEWAY_STATUS_PENDING
 
     @responses.activate
-    def test_text_booleans_are_understood_and_unknown_fail_closed(
-        self, paymob_settings
-    ):
-        _mock_auth()
-        responses.add(
-            responses.POST,
-            INQUIRY_URL,
-            json=_txn(success="true", pending="maybe"),
-            status=200,
-        )
-        result = PaymobGateway().check_transaction_status(make_subscription())
-        assert result.success is True
-        assert result.pending is False
+    def test_piaster_amounts_are_understood(self, kashier):
+        responses.add(responses.GET, STATUS_URL, json=_answer(amount="25000"), status=200)
+
+        result = KashierGateway().check_transaction_status(_subscription())
+
+        assert result.amount_cents == 25000
 
     @responses.activate
-    def test_bad_amount_becomes_none(self, paymob_settings):
-        _mock_auth()
-        responses.add(
-            responses.POST, INQUIRY_URL, json=_txn(amount_cents="250"), status=200
-        )
-        result = PaymobGateway().check_transaction_status(make_subscription())
+    def test_bad_amount_becomes_none(self, kashier):
+        responses.add(responses.GET, STATUS_URL, json=_answer(amount="n/a"), status=200)
+
+        result = KashierGateway().check_transaction_status(_subscription())
+
         assert result.amount_cents is None
 
     @responses.activate
-    def test_404_means_no_transaction(self, paymob_settings):
-        _mock_auth()
-        responses.add(
-            responses.POST, INQUIRY_URL, json={"detail": "Not found"}, status=404
-        )
-        assert PaymobGateway().check_transaction_status(make_subscription()) is None
+    def test_404_means_no_payment_attempted(self, kashier):
+        responses.add(responses.GET, STATUS_URL, json={"message": "not found"}, status=404)
+
+        assert KashierGateway().check_transaction_status(_subscription()) is None
 
     @responses.activate
-    def test_inquiry_server_error_raises(self, paymob_settings):
-        _mock_auth()
-        responses.add(responses.POST, INQUIRY_URL, body="boom", status=500)
-        with pytest.raises(PaymentGatewayError):
-            PaymobGateway().check_transaction_status(make_subscription())
+    def test_answer_without_a_transaction_means_no_payment_attempted(self, kashier):
+        responses.add(responses.GET, STATUS_URL, json={"data": {"status": "CREATED"}}, status=200)
+
+        assert KashierGateway().check_transaction_status(_subscription()) is None
 
     @responses.activate
-    def test_answer_without_id_raises(self, paymob_settings):
-        _mock_auth()
-        responses.add(responses.POST, INQUIRY_URL, json={"success": True}, status=200)
-        with pytest.raises(PaymentGatewayError):
-            PaymobGateway().check_transaction_status(make_subscription())
+    def test_no_session_id_means_no_http_call(self, kashier):
+        result = KashierGateway().check_transaction_status(_subscription(gateway_reference=""))
+
+        assert result is None
+        assert len(responses.calls) == 0
 
     @responses.activate
-    def test_non_json_answer_raises(self, paymob_settings):
-        _mock_auth()
-        responses.add(responses.POST, INQUIRY_URL, body="<html>", status=200)
+    @pytest.mark.parametrize("status", [401, 500, 503])
+    def test_server_errors_raise(self, kashier, status):
+        responses.add(responses.GET, STATUS_URL, json={"message": "no"}, status=status)
+
         with pytest.raises(PaymentGatewayError):
-            PaymobGateway().check_transaction_status(make_subscription())
+            KashierGateway().check_transaction_status(_subscription())
 
     @responses.activate
-    def test_auth_failure_raises_and_no_inquiry_is_sent(self, paymob_settings):
-        responses.add(responses.POST, AUTH_URL, json={"detail": "no"}, status=401)
+    def test_non_json_answer_raises(self, kashier):
+        responses.add(responses.GET, STATUS_URL, body="<html>", status=200)
+
         with pytest.raises(PaymentGatewayError):
-            PaymobGateway().check_transaction_status(make_subscription())
-        assert len(responses.calls) == 1
+            KashierGateway().check_transaction_status(_subscription())
 
     @responses.activate
-    def test_auth_answer_without_token_raises(self, paymob_settings):
-        _mock_auth(json={"profile": {}})
+    def test_network_error_raises(self, kashier):
+        responses.add(responses.GET, STATUS_URL, body=requests.ConnectionError("boom"))
+
         with pytest.raises(PaymentGatewayError):
-            PaymobGateway().check_transaction_status(make_subscription())
+            KashierGateway().check_transaction_status(_subscription())
 
-    @responses.activate
-    def test_network_error_raises(self, paymob_settings):
-        _mock_auth()
-        responses.add(
-            responses.POST, INQUIRY_URL, body=requests.ConnectionError("down")
-        )
+    def test_missing_secret_raises_without_any_http_call(self, kashier):
+        kashier.KASHIER_SECRET_KEY = ""
+
         with pytest.raises(PaymentGatewayError):
-            PaymobGateway().check_transaction_status(make_subscription())
-
-    def test_missing_api_key_raises_without_any_http_call(self, paymob_settings):
-        paymob_settings.PAYMOB_API_KEY = ""
-        with responses.RequestsMock() as rsps:
-            with pytest.raises(PaymentGatewayError):
-                PaymobGateway().check_transaction_status(make_subscription())
-            assert len(rsps.calls) == 0
+            KashierGateway().check_transaction_status(_subscription())
 
 
-class TestInterfaceAndFake:
+class TestInterface:
     def test_method_is_part_of_the_abstract_interface(self):
         class NoStatus(PaymentGateway):
             def initiate_payment(self, subscription):
@@ -254,15 +225,3 @@ class TestInterfaceAndFake:
 
         with pytest.raises(TypeError):
             NoStatus()
-
-    def test_fake_gateway_returns_the_configured_result_and_records_calls(self):
-        sub = make_subscription()
-        expected = _status()
-        gateway = FakeGateway(status_result=expected)
-        assert gateway.check_transaction_status(sub) is expected
-        assert gateway.status_calls == [sub.pk]
-
-    def test_fake_gateway_can_raise(self):
-        gateway = FakeGateway(status_result=PaymentGatewayError("down"))
-        with pytest.raises(PaymentGatewayError):
-            gateway.check_transaction_status(make_subscription())

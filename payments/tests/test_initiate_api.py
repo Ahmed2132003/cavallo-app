@@ -203,11 +203,11 @@ def test_gateway_failure_gives_503_hides_details_and_marks_rows_failed(settings)
     assert FeaturedSubscription.objects.count() == 0
 
 
-def test_unconfigured_paymob_gives_503_not_500(settings):
-    settings.PAYMENT_GATEWAY = "payments.gateways.paymob.PaymobGateway"
-    settings.PAYMOB_SECRET_KEY = ""
-    settings.PAYMOB_PUBLIC_KEY = ""
-    settings.PAYMOB_INTEGRATION_ID = ""
+def test_unconfigured_kashier_gives_503_not_500(settings):
+    settings.PAYMENT_GATEWAY = "payments.gateways.kashier.KashierGateway"
+    settings.KASHIER_MID = ""
+    settings.KASHIER_PAYMENT_API_KEY = ""
+    settings.KASHIER_SECRET_KEY = ""
     profile = make_business("owner")
     plan = make_plan()
 
@@ -232,7 +232,7 @@ def test_module_boundaries():
         elif isinstance(node, ast.Attribute):
             used.add(node.attr)
 
-    assert "payments.gateways.paymob" not in imported
+    assert "payments.gateways.kashier" not in imported
     assert not any(name.startswith("monetization") for name in imported)
     assert not used & {
         "activate_subscription",

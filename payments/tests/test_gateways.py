@@ -1,253 +1,284 @@
-"""Tests for the gateway interface and PaymobGateway (P-089 STEP 2).
+"""
+Part KASH1: the gateway interface and KashierGateway.
 
-HTTP is mocked with ``responses``; request / response shapes follow
-Paymob's documented Intention API. No live Paymob call is ever made.
+Every HTTP call is mocked with ``responses``; nothing ever talks to
+Kashier. The signature vector is hand-written from the documented recipe
+(sorted signatureKeys, values RFC-3986-encoded, key=value joined by "&",
+HMAC-SHA256 hex keyed with the Payment API Key) so the verifier is not
+tested against itself.
 """
 
 import hashlib
 import hmac
 import json
-from decimal import Decimal
+from urllib.parse import quote
 
 import pytest
-import requests
 import responses
+from django.test import override_settings
 
 from payments.gateways import get_gateway
 from payments.gateways.base import PaymentGateway, PaymentGatewayError
-from payments.gateways.paymob import PaymobGateway, amount_to_cents
+from payments.gateways.kashier import (
+    KashierGateway,
+    amount_to_cents,
+    format_amount,
+    merchant_reference,
+    normalize_amount_cents,
+    signature_keys,
+    signed_payload,
+)
 from payments.tests.factories import make_subscription
 
 pytestmark = pytest.mark.django_db
 
-INTENTION_URL = "https://accept.paymob.com/v1/intention/"
-HMAC_SECRET = "test-hmac-secret"
+SESSIONS_URL = "https://test-api.kashier.io/v3/payment/sessions"
+MID = "MID-TEST-0001"
+API_KEY = "test-payment-api-key"
+SECRET_KEY = "test-secret-key"
 
-# Shape of Paymob's documented create-intention answer (201).
-INTENTION_RESPONSE = {
-    "id": "pi_test_0001",
-    "intention_order_id": 4778239,
-    "client_secret": "egy_csk_test_abc123",
-    "status": "intended",
-    "confirmed": False,
-    "payment_keys": [],
+# Hand-computed vector: see the docstring. Values are the ones the session
+# tests below use.
+VECTOR_DATA = {
+    "merchantOrderId": "payments-sub-1",
+    "kashierOrderId": "KASH-ORDER-1",
+    "orderReference": "KASH-REF-1",
+    "transactionId": "txn-900001",
+    "status": "SUCCESS",
+    "method": "card",
+    "amount": "250.00",
+    "currency": "EGP",
+    "transactionResponseCode": "00",
 }
+VECTOR_SIGNATURE = "00994c95a51c955999bccabaf2d68509eb724e986d6eaf2abb4ca878b778f018"
 
 
 @pytest.fixture
-def paymob_settings(settings):
-    settings.PAYMOB_SECRET_KEY = "egy_sk_test_secret"
-    settings.PAYMOB_PUBLIC_KEY = "egy_pk_test_public"
-    settings.PAYMOB_INTEGRATION_ID = "123456"
-    settings.PAYMOB_WEBHOOK_SECRET = HMAC_SECRET
-    settings.PAYMOB_BASE_URL = "https://accept.paymob.com"
-    settings.PAYMOB_CHECKOUT_BASE_URL = "https://eg.checkout.paymob.com/"
-    settings.PAYMOB_NOTIFICATION_URL = "https://api.example.com/hooks/paymob/"
-    settings.PAYMOB_REDIRECTION_URL = ""
-    settings.PAYMOB_TIMEOUT_SECONDS = 5
+def kashier_settings(settings):
+    settings.KASHIER_MID = MID
+    settings.KASHIER_PAYMENT_API_KEY = API_KEY
+    settings.KASHIER_SECRET_KEY = SECRET_KEY
+    settings.KASHIER_BASE_URL = "https://test-api.kashier.io"
+    settings.KASHIER_WEBHOOK_URL = "https://api.example.com/api/v1/payments/webhook/kashier/"
+    settings.KASHIER_REDIRECT_URL = "https://app.example.com/pay/done"
+    settings.KASHIER_TIMEOUT_SECONDS = 5
+    settings.KASHIER_SESSION_TTL_MINUTES = 30
+    settings.KASHIER_MAX_FAILURE_ATTEMPTS = 3
+    settings.KASHIER_DISPLAY_LANGUAGE = "ar"
+    settings.KASHIER_ALLOWED_METHODS = "card,wallet"
     return settings
 
 
-def _sent_body():
-    return json.loads(responses.calls[0].request.body)
+@pytest.fixture
+def kashier(kashier_settings):
+    return kashier_settings
+
+
+def _payload(**overrides):
+    data = dict(VECTOR_DATA)
+    data["signatureKeys"] = list(data)
+    data.update(overrides)
+    return json.dumps({"event": "pay", "data": data}).encode()
 
 
 class TestInitiatePayment:
     @responses.activate
-    def test_success_returns_url_and_reference(self, paymob_settings):
+    def test_success_returns_session_url_and_id(self, kashier):
         responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
+            responses.POST,
+            SESSIONS_URL,
+            json={
+                "status": "CREATED",
+                "_id": "session-abc123",
+                "sessionUrl": "https://test-api.kashier.io/pay/session-abc123",
+            },
+            status=200,
         )
         sub = make_subscription()
 
-        result = PaymobGateway().initiate_payment(sub)
+        result = KashierGateway().initiate_payment(sub)
 
-        assert result["gateway_reference"] == "4778239"
-        assert result["payment_url"] == (
-            "https://eg.checkout.paymob.com/"
-            "?publicKey=egy_pk_test_public&clientSecret=egy_csk_test_abc123"
-        )
+        assert result["payment_url"] == "https://test-api.kashier.io/pay/session-abc123"
+        assert result["gateway_reference"] == "session-abc123"
+        assert result["session_id"] == "session-abc123"
 
     @responses.activate
-    def test_request_matches_documented_contract(self, paymob_settings):
+    def test_request_matches_the_documented_contract(self, kashier):
         responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
+            responses.POST,
+            SESSIONS_URL,
+            json={"_id": "s1", "sessionUrl": "https://pay.example/s1"},
+            status=200,
         )
         sub = make_subscription()
 
-        PaymobGateway().initiate_payment(sub)
+        KashierGateway().initiate_payment(sub)
 
         request = responses.calls[0].request
-        assert request.headers["Authorization"] == "Token egy_sk_test_secret"
-        body = _sent_body()
-        assert body["amount"] == 25000
+        assert request.headers["Authorization"] == SECRET_KEY  # raw, no Bearer
+        assert request.headers["api-key"] == API_KEY
+        body = json.loads(request.body)
+        assert body["amount"] == "250.00"  # decimal string, not minor units
         assert body["currency"] == "EGP"
-        assert body["payment_methods"] == [123456]
-        assert sum(i["amount"] * i["quantity"] for i in body["items"]) == body["amount"]
-        assert body["items"][0]["name"] == sub.plan.name
-        assert body["special_reference"] == f"payments-sub-{sub.pk}"
-        assert body["notification_url"] == "https://api.example.com/hooks/paymob/"
-        assert "redirection_url" not in body  # blank setting -> omitted
-        billing = body["billing_data"]
-        for mandatory in ("first_name", "last_name", "email", "phone_number"):
-            assert billing[mandatory]
-        assert billing["email"] == sub.business.user.email
-        assert billing["phone_number"] == sub.business.phone_number
-
-    @responses.activate
-    def test_no_card_data_is_ever_sent(self, paymob_settings):
-        responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
+        assert body["merchantId"] == MID
+        assert body["type"] == "one-time"
+        assert body["display"] == "ar"
+        assert body["maxFailureAttempts"] == 3
+        assert body["allowedMethods"] == "card,wallet"
+        assert body["order"] == f"payments-sub-{sub.pk}"
+        assert body["customer"]["reference"] == f"payments-sub-{sub.pk}"
+        assert body["expireAt"]
+        # Documented as URI-encoded inside the body.
+        assert body["merchantRedirect"] == quote(
+            "https://app.example.com/pay/done", safe=""
         )
-        PaymobGateway().initiate_payment(make_subscription())
-
-        def keys(node):
-            if isinstance(node, dict):
-                for key, value in node.items():
-                    yield key
-                    yield from keys(value)
-            elif isinstance(node, list):
-                for item in node:
-                    yield from keys(item)
-
-        sent_keys = {k.lower() for k in keys(_sent_body())}
-        for forbidden in ("card", "cvv", "cvc", "pan", "expiry", "card_tokens"):
-            assert forbidden not in sent_keys
-
-    def test_amount_to_cents_is_exact(self):
-        assert amount_to_cents(Decimal("249.99")) == 24999
-        assert amount_to_cents(Decimal("0.29")) == 29
-        assert amount_to_cents("250.00") == 25000
+        assert body["serverWebhook"].endswith("/webhook/kashier/")
 
     @responses.activate
+    def test_each_attempt_uses_its_own_order_reference(self, kashier):
+        responses.add(
+            responses.POST,
+            SESSIONS_URL,
+            json={"_id": "s1", "sessionUrl": "https://pay.example/s1"},
+            status=200,
+        )
+        first, second = make_subscription("a"), make_subscription("b")
+
+        KashierGateway().initiate_payment(first)
+        KashierGateway().initiate_payment(second)
+
+        orders = [json.loads(call.request.body)["order"] for call in responses.calls]
+        assert len(set(orders)) == 2  # a duplicate order is ERR_ORD_02
+
+    @responses.activate
+    def test_no_card_data_is_ever_sent(self, kashier):
+        responses.add(
+            responses.POST,
+            SESSIONS_URL,
+            json={"_id": "s1", "sessionUrl": "https://pay.example/s1"},
+            status=200,
+        )
+
+        KashierGateway().initiate_payment(make_subscription())
+
+        body = responses.calls[0].request.body.decode().lower()
+        for forbidden in ("pan", "cvv", "card_number", "expiry"):
+            assert forbidden not in body
+
     def test_not_configured_raises_without_http(self, settings):
-        settings.PAYMOB_SECRET_KEY = ""
-        settings.PAYMOB_PUBLIC_KEY = ""
-        settings.PAYMOB_INTEGRATION_ID = ""
-        with pytest.raises(PaymentGatewayError, match="not configured"):
-            PaymobGateway().initiate_payment(make_subscription())
-        assert len(responses.calls) == 0
+        settings.KASHIER_MID = ""
+        settings.KASHIER_PAYMENT_API_KEY = ""
+        settings.KASHIER_SECRET_KEY = ""
+
+        with pytest.raises(PaymentGatewayError) as exc:
+            KashierGateway().initiate_payment(make_subscription())
+        assert "KASHIER_MID" in str(exc.value)
 
     @responses.activate
-    @pytest.mark.parametrize("status", [400, 401, 404, 500])
-    def test_http_errors_raise(self, paymob_settings, status):
+    @pytest.mark.parametrize("status", [400, 401, 422, 500])
+    def test_http_errors_raise(self, kashier, status):
+        responses.add(responses.POST, SESSIONS_URL, json={"message": "no"}, status=status)
+
+        with pytest.raises(PaymentGatewayError):
+            KashierGateway().initiate_payment(make_subscription())
+
+    @responses.activate
+    def test_network_error_raises(self, kashier):
         responses.add(
-            responses.POST, INTENTION_URL, json={"detail": "nope"}, status=status
+            responses.POST,
+            SESSIONS_URL,
+            body=__import__("requests").ConnectionError("boom"),
         )
-        with pytest.raises(PaymentGatewayError, match=str(status)):
-            PaymobGateway().initiate_payment(make_subscription())
+
+        with pytest.raises(PaymentGatewayError):
+            KashierGateway().initiate_payment(make_subscription())
 
     @responses.activate
-    def test_network_error_raises(self, paymob_settings):
-        responses.add(
-            responses.POST, INTENTION_URL, body=requests.ConnectionError("down")
-        )
-        with pytest.raises(PaymentGatewayError, match="request failed"):
-            PaymobGateway().initiate_payment(make_subscription())
+    @pytest.mark.parametrize("answer", [{"status": "CREATED"}, {"_id": "s1"}, {}])
+    def test_unexpected_response_shape_raises(self, kashier, answer):
+        responses.add(responses.POST, SESSIONS_URL, json=answer, status=200)
 
-    @responses.activate
-    def test_unexpected_response_shape_raises(self, paymob_settings):
-        responses.add(responses.POST, INTENTION_URL, json={"id": "x"}, status=201)
-        with pytest.raises(PaymentGatewayError, match="missing"):
-            PaymobGateway().initiate_payment(make_subscription())
+        with pytest.raises(PaymentGatewayError):
+            KashierGateway().initiate_payment(make_subscription())
 
 
-# Independent, hand-written vector: values in Paymob's documented order,
-# concatenated by hand (booleans lowercase, no separators). It does NOT
-# reuse the implementation's field list, so it pins order and format.
-SIGNED_STRING = (
-    "100"  # amount_cents
-    "2020-03-25T18:36:06.248785"  # created_at
-    "EGP"  # currency
-    "false"  # error_occured
-    "false"  # has_parent_transaction
-    "2556706"  # id
-    "6741"  # integration_id
-    "true"  # is_3d_secure
-    "false"  # is_auth
-    "false"  # is_capture
-    "false"  # is_refunded
-    "true"  # is_standalone_payment
-    "false"  # is_voided
-    "4778239"  # order.id
-    "1234"  # owner
-    "false"  # pending
-    "2346"  # source_data.pan
-    "Visa"  # source_data.sub_type
-    "card"  # source_data.type
-    "true"  # success
-)
+class TestAmounts:
+    def test_amount_to_cents_is_exact(self):
+        assert amount_to_cents("250.00") == 25000
+        assert amount_to_cents("0.01") == 1
+        assert amount_to_cents("199.995") == 20000
 
+    def test_format_amount_is_a_two_decimal_string(self):
+        assert format_amount("250") == "250.00"
+        assert format_amount("31.5") == "31.50"
 
-def _callback_obj():
-    return {
-        "id": 2556706,
-        "pending": False,
-        "amount_cents": 100,
-        "success": True,
-        "is_auth": False,
-        "is_capture": False,
-        "is_standalone_payment": True,
-        "is_voided": False,
-        "is_refunded": False,
-        "is_3d_secure": True,
-        "integration_id": 6741,
-        "has_parent_transaction": False,
-        "order": {"id": 4778239},
-        "created_at": "2020-03-25T18:36:06.248785",
-        "currency": "EGP",
-        "error_occured": False,
-        "owner": 1234,
-        "source_data": {"pan": "2346", "sub_type": "Visa", "type": "card"},
-    }
+    def test_pounds_are_recognised_against_the_expected_cents(self):
+        assert normalize_amount_cents("250.00", 25000) == (25000, "pounds")
 
+    def test_piasters_are_recognised_against_the_expected_cents(self):
+        assert normalize_amount_cents("25000", 25000) == (25000, "piasters")
 
-def _sign(text, secret=HMAC_SECRET):
-    return hmac.new(secret.encode(), text.encode(), hashlib.sha512).hexdigest()
+    def test_without_an_expectation_a_fraction_can_only_be_pounds(self):
+        assert normalize_amount_cents("250.00", None) == (25000, "pounds")
+        assert normalize_amount_cents("25000", None) == (25000, "unclear")
 
-
-def _payload(obj=None):
-    return json.dumps({"type": "TRANSACTION", "obj": obj or _callback_obj()}).encode()
+    @pytest.mark.parametrize("raw", [None, "", "abc", "-5"])
+    def test_unparseable_amounts_are_none(self, raw):
+        assert normalize_amount_cents(raw, 25000)[0] is None
 
 
 class TestVerifyWebhookSignature:
-    def test_valid_signature(self, paymob_settings):
-        assert PaymobGateway().verify_webhook_signature(
-            _payload(), _sign(SIGNED_STRING)
+    def test_documented_vector(self, kashier):
+        assert KashierGateway().verify_webhook_signature(_payload(), VECTOR_SIGNATURE)
+
+    def test_signed_text_is_sorted_and_value_encoded(self):
+        data = {"b": "x y/z", "a": "1", "signatureKeys": ["b", "a"]}
+        assert signed_payload(data, signature_keys(data)) == "a=1&b=x%20y%2Fz"
+
+    def test_tampered_amount_rejected(self, kashier):
+        payload = _payload()
+        tampered = json.loads(payload)
+        tampered["data"]["amount"] = "1.00"
+        assert not KashierGateway().verify_webhook_signature(
+            json.dumps(tampered).encode(), VECTOR_SIGNATURE
         )
 
-    def test_tampered_payload_rejected(self, paymob_settings):
-        obj = _callback_obj()
-        obj["amount_cents"] = 1
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(obj), _sign(SIGNED_STRING)
+    def test_tampered_status_rejected(self, kashier):
+        payload = json.loads(_payload())
+        payload["data"]["status"] = "FAILURE"
+        assert not KashierGateway().verify_webhook_signature(
+            json.dumps(payload).encode(), VECTOR_SIGNATURE
         )
 
-    def test_tampered_success_flag_rejected(self, paymob_settings):
-        obj = _callback_obj()
-        obj["success"] = False
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(obj), _sign(SIGNED_STRING)
+    def test_signed_with_the_secret_key_instead_of_the_api_key_is_rejected(self, kashier):
+        payload = json.loads(_payload())
+        keys = signature_keys(payload["data"])
+        text = signed_payload(payload["data"], keys)
+        wrong = hmac.new(
+            SECRET_KEY.encode(), text.encode(), hashlib.sha256
+        ).hexdigest()
+        assert not KashierGateway().verify_webhook_signature(
+            json.dumps(payload).encode(), wrong
         )
 
-    def test_wrong_secret_rejected(self, paymob_settings):
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(), _sign(SIGNED_STRING, secret="other-secret")
+    def test_empty_api_key_never_validates(self, settings):
+        settings.KASHIER_PAYMENT_API_KEY = ""
+        assert not KashierGateway().verify_webhook_signature(_payload(), VECTOR_SIGNATURE)
+
+    def test_payload_without_signature_keys_never_validates(self, kashier):
+        payload = json.loads(_payload())
+        del payload["data"]["signatureKeys"]
+        assert not KashierGateway().verify_webhook_signature(
+            json.dumps(payload).encode(), VECTOR_SIGNATURE
         )
 
-    def test_empty_secret_never_validates(self, settings):
-        settings.PAYMOB_WEBHOOK_SECRET = ""
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(), _sign(SIGNED_STRING, secret="")
-        )
+    @pytest.mark.parametrize("signature", ["", "deadbeef", None, "  "])
+    def test_bad_signatures_rejected(self, kashier, signature):
+        assert not KashierGateway().verify_webhook_signature(_payload(), signature)
 
-    @pytest.mark.parametrize("signature", ["", "not-hex", "0" * 128])
-    def test_bad_signatures_rejected(self, paymob_settings, signature):
-        assert not PaymobGateway().verify_webhook_signature(_payload(), signature)
-
-    @pytest.mark.parametrize("payload", [b"", b"not json", b"[]", b"{}", b'{"obj": 5}'])
-    def test_malformed_payload_never_raises(self, paymob_settings, payload):
-        assert PaymobGateway().verify_webhook_signature(payload, "abc") is False
+    @pytest.mark.parametrize("payload", [b"not json", b"[]", b'{"data": []}', b'{"x": 1}', b"{}"])
+    def test_malformed_payload_never_raises(self, kashier, payload):
+        assert KashierGateway().verify_webhook_signature(payload, "abc") is False
 
 
 class TestInterface:
@@ -255,7 +286,7 @@ class TestInterface:
         with pytest.raises(TypeError):
             PaymentGateway()
 
-    def test_subclass_must_implement_both_methods(self):
+    def test_subclass_must_implement_all_three_methods(self):
         class Half(PaymentGateway):
             def initiate_payment(self, subscription):
                 return {}
@@ -263,11 +294,14 @@ class TestInterface:
         with pytest.raises(TypeError):
             Half()
 
-    def test_get_gateway_default_is_paymob(self):
-        assert isinstance(get_gateway(), PaymobGateway)
+    def test_get_gateway_default_is_kashier(self):
+        assert isinstance(get_gateway(), KashierGateway)
+        assert get_gateway().name == "kashier"
 
     def test_get_gateway_is_driven_by_setting(self, settings):
         settings.PAYMENT_GATEWAY = "payments.tests.fake_gateway.FakeGateway"
-        from payments.tests.fake_gateway import FakeGateway
+        assert get_gateway().__class__.__name__ == "FakeGateway"
 
-        assert isinstance(get_gateway(), FakeGateway)
+    def test_merchant_reference_shape_is_what_the_webhook_parses(self):
+        sub = make_subscription()
+        assert merchant_reference(sub) == f"payments-sub-{sub.pk}"

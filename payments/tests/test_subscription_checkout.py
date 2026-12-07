@@ -4,7 +4,7 @@ and the webhook hook that activates the storage plan.
 
 Checkout tests use FakeGateway through settings.PAYMENT_GATEWAY.
 Webhook tests build the pending rows with the service (FakeGateway
-injected) and then post a REAL signed Paymob webhook, so the real HMAC
+injected) and then post a REAL signed Kashier webhook, so the real signature
 check runs. Activation is observed with spies that WRAP the real
 functions.
 """
@@ -47,7 +47,7 @@ class FailingGateway(FakeGateway):
 
 @pytest.fixture(autouse=True)
 def _webhook_secret(settings):
-    settings.PAYMOB_WEBHOOK_SECRET = SECRET
+    settings.KASHIER_PAYMENT_API_KEY = SECRET
 
 
 @pytest.fixture
@@ -120,6 +120,9 @@ def test_regular_plan_checkout_charges_the_server_side_price(fake_gateway):
         "payment_id": payment.pk,
         "checkout_url": f"https://fake-pay.example/checkout/{payment.pk}",
         "amount_egp": "199.00",
+        # Part KASH1 additive fields (FakeGateway keeps the base name).
+        "session_id": f"fake-{payment.pk}",
+        "gateway": "gateway",
     }
     assert payment.kind == KIND_STORAGE
     assert payment.business_id == owner.pk
@@ -410,7 +413,8 @@ def test_duplicate_webhook_does_not_activate_twice(storage_spy):
     second = post_webhook(APIClient(), payload)
 
     assert first.status_code == 200
-    assert second.status_code == 200
+    # Part KASH1: an already-processed event answers 409.
+    assert second.status_code == 409
     assert storage_spy.call_count == 1
     assert (
         StorageSubscription.objects.get(business=owner).current_period_end
@@ -444,7 +448,8 @@ def test_amount_mismatch_on_a_custom_payment_is_not_activated(
     owner = make_business("owner")
     payment, quote = _pay(owner, "infinity", 20)  # server amount: 630.00
     payload = _payload(payment, quote)
-    payload["obj"]["amount_cents"] = wrong_cents
+    # A different amount, in pounds like Kashier sends it.
+    payload["data"]["amount"] = f"{wrong_cents / 100:.2f}"
 
     response = post_webhook(APIClient(), payload)
 

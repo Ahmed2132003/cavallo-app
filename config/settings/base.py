@@ -590,31 +590,32 @@ CHAT_VIDEO_MAX_MB = env.int("CHAT_VIDEO_MAX_MB", default=1024)
 FCM_PROJECT_ID = env("FCM_PROJECT_ID", default="")
 FCM_SERVICE_ACCOUNT_JSON_PATH = env("FCM_SERVICE_ACCOUNT_JSON_PATH", default="")
 
-# Part P-089: payments. The gateway is chosen by a dotted path so the
-# provider can be swapped without touching calling code. Paymob values
-# stay blank until real credentials exist (architecture Section 7 item 3);
-# blank means PaymobGateway.initiate_payment() raises PaymentGatewayError.
+# Part KASH1: payments. The gateway is chosen by a dotted path so the
+# provider can be swapped without touching calling code. Kashier values
+# stay blank until Ahmed pastes his test-mode credentials (architecture
+# Section 7 item 3); blank means KashierGateway.initiate_payment() raises
+# PaymentGatewayError and every webhook is rejected.
 PAYMENT_GATEWAY = env(
-    "PAYMENT_GATEWAY", default="payments.gateways.paymob.PaymobGateway"
+    "PAYMENT_GATEWAY", default="payments.gateways.kashier.KashierGateway"
 )
-# Legacy auth-token flow; the Intention API does not use it.
-PAYMOB_API_KEY = env("PAYMOB_API_KEY", default="")
-# Sent as "Authorization: Token <secret key>" when creating an intention.
-PAYMOB_SECRET_KEY = env("PAYMOB_SECRET_KEY", default="")
-# Goes into the unified-checkout redirect URL.
-PAYMOB_PUBLIC_KEY = env("PAYMOB_PUBLIC_KEY", default="")
-# Integration id(s) used as payment_methods (must match test/live keys).
-PAYMOB_INTEGRATION_ID = env("PAYMOB_INTEGRATION_ID", default="")
-# The dashboard's HMAC secret (NOT the API key) for webhook verification.
-PAYMOB_WEBHOOK_SECRET = env("PAYMOB_WEBHOOK_SECRET", default="")
-PAYMOB_BASE_URL = env("PAYMOB_BASE_URL", default="https://accept.paymob.com")
-PAYMOB_CHECKOUT_BASE_URL = env(
-    "PAYMOB_CHECKOUT_BASE_URL", default="https://eg.checkout.paymob.com/"
-)
-# Optional per-intention callback / redirect URLs (omitted when blank).
-PAYMOB_NOTIFICATION_URL = env("PAYMOB_NOTIFICATION_URL", default="")
-PAYMOB_REDIRECTION_URL = env("PAYMOB_REDIRECTION_URL", default="")
-PAYMOB_TIMEOUT_SECONDS = env.int("PAYMOB_TIMEOUT_SECONDS", default=15)
+# Dashboard "Account details" merchant id, sent as merchantId.
+KASHIER_MID = env("KASHIER_MID", default="")
+# Integrations -> Payment API key. Signs webhooks AND goes in the api-key header.
+KASHIER_PAYMENT_API_KEY = env("KASHIER_PAYMENT_API_KEY", default="")
+# Secret keys -> "Payment sessions: Write". Authorization header only.
+KASHIER_SECRET_KEY = env("KASHIER_SECRET_KEY", default="")
+# Test host until the live account is approved.
+KASHIER_BASE_URL = env("KASHIER_BASE_URL", default="https://test-api.kashier.io")
+# Where Kashier posts the payment result / sends the payer afterwards.
+KASHIER_WEBHOOK_URL = env("KASHIER_WEBHOOK_URL", default="")
+KASHIER_REDIRECT_URL = env("KASHIER_REDIRECT_URL", default="")
+KASHIER_TIMEOUT_SECONDS = env.int("KASHIER_TIMEOUT_SECONDS", default=15)
+# How long a hosted payment page stays payable.
+KASHIER_SESSION_TTL_MINUTES = env.int("KASHIER_SESSION_TTL_MINUTES", default=30)
+KASHIER_MAX_FAILURE_ATTEMPTS = env.int("KASHIER_MAX_FAILURE_ATTEMPTS", default=3)
+# Checkout page language and the methods the hosted page may offer.
+KASHIER_DISPLAY_LANGUAGE = env("KASHIER_DISPLAY_LANGUAGE", default="ar")
+KASHIER_ALLOWED_METHODS = env("KASHIER_ALLOWED_METHODS", default="card,wallet")
 
 # ---------------------------------------------------------------------------
 # Part BE-03 - Infinity (custom storage plan) pricing (D4 / D4b). Read at call

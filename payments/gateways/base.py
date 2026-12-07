@@ -65,6 +65,9 @@ class GatewayTransactionStatus:
 
 
 class PaymentGateway(ABC):
+    #: Short provider name for API responses (Part KASH1).
+    name: str = "gateway"
+
     @abstractmethod
     def initiate_payment(self, subscription: "Subscription") -> dict:
         """

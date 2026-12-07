@@ -1,7 +1,7 @@
 """
 Part P-090 (STEP 2): processing of a signature-VERIFIED payment webhook.
 
-Only called by payments.views.PaymobWebhookView AFTER the signature has
+Only called by payments.views.KashierWebhookView AFTER the signature has
 been verified. It never sees an unverified payload.
 
 Rules:
@@ -51,8 +51,17 @@ OUTCOME_IGNORED = "ignored"
 OUTCOME_UNMATCHED = "unmatched"
 OUTCOME_REJECTED = "rejected_mismatch"
 
-# special_reference set by PaymobGateway.build_intention_body().
+# The ``order`` reference set by KashierGateway.build_session_body().
 _MERCHANT_REF = re.compile(r"payments-sub-(\d+)")
+
+
+def subscription_id_from_merchant_reference(value) -> int | None:
+    """
+    The payments.Subscription id encoded in our gateway order reference
+    ("payments-sub-<pk>"), or None when the value is not one of ours.
+    """
+    match = _MERCHANT_REF.fullmatch(str(value or ""))
+    return int(match.group(1)) if match else None
 
 
 def _to_cents(amount) -> int:
@@ -89,10 +98,12 @@ def _resolve_subscription_id(event: "WebhookEvent"):
         if by_reference is not None:
             return by_reference
 
-    match = _MERCHANT_REF.fullmatch(event.merchant_order_id)
-    if match:
+    subscription_id = subscription_id_from_merchant_reference(
+        event.merchant_order_id
+    )
+    if subscription_id is not None:
         return (
-            Subscription.objects.filter(pk=int(match.group(1)))
+            Subscription.objects.filter(pk=subscription_id)
             .values_list("pk", flat=True)
             .first()
         )

@@ -45,7 +45,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def configured(settings):
-    settings.PAYMOB_WEBHOOK_SECRET = SECRET
+    settings.KASHIER_PAYMENT_API_KEY = SECRET
     return settings
 
 
@@ -68,7 +68,8 @@ class TestDuplicateDelivery:
         second = post_webhook(client, payload)
 
         assert first.status_code == 200
-        assert second.status_code == 200
+        # Part KASH1: an already-processed event answers 409.
+        assert second.status_code == 409
         assert activate_spy.call_count == 1
         assert FeaturedSubscription.objects.count() == 1
         assert Transaction.objects.count() == 1
@@ -83,7 +84,7 @@ class TestDuplicateDelivery:
 
         response = post_webhook(client, payload)
 
-        assert response.status_code == 200
+        assert response.status_code == 409
         assert db_snapshot() == before
         featured.refresh_from_db()
         assert featured.expires_at == expires_before
@@ -95,7 +96,7 @@ class TestDuplicateDelivery:
 
         statuses = [post_webhook(client, payload).status_code for _ in range(5)]
 
-        assert statuses == [200] * 5
+        assert statuses == [200] + [409] * 4
         assert activate_spy.call_count == 1
         assert FeaturedSubscription.objects.count() == 1
 
@@ -109,7 +110,7 @@ class TestDuplicateDelivery:
 
         response = post_webhook(client, payload)
 
-        assert response.status_code == 200
+        assert response.status_code == 409
         assert activate_spy.call_count == 1
         business.refresh_from_db()
         assert business.is_featured is False
@@ -191,18 +192,19 @@ class TestEndToEnd:
     def test_initiate_then_signed_webhook_activates_once(
         self, client, settings, activate_spy
     ):
-        settings.PAYMOB_SECRET_KEY = "egy_sk_test_x"
-        settings.PAYMOB_PUBLIC_KEY = "egy_pk_test_x"
-        settings.PAYMOB_INTEGRATION_ID = "111111"
+        settings.KASHIER_MID = "MID-TEST-0001"
+        settings.KASHIER_PAYMENT_API_KEY = "test-payment-api-key"
+        settings.KASHIER_SECRET_KEY = "test-secret-key"
+        settings.KASHIER_BASE_URL = "https://test-api.kashier.io"
         responses.add(
             responses.POST,
-            settings.PAYMOB_BASE_URL.rstrip("/") + "/v1/intention/",
+            "https://test-api.kashier.io/v3/payment/sessions",
             json={
-                "id": "intention-1",
-                "intention_order_id": ORDER_ID,
-                "client_secret": "egy_csk_test_abc",
+                "status": "CREATED",
+                "_id": "session-e2e",
+                "sessionUrl": "https://test-api.kashier.io/pay/session-e2e",
             },
-            status=201,
+            status=200,
         )
         business = make_business("e2e")
         plan = make_plan()
@@ -210,7 +212,7 @@ class TestEndToEnd:
         initiate_subscription_payment(business, plan)
 
         subscription = Subscription.objects.get(business=business)
-        assert subscription.gateway_reference == str(ORDER_ID)
+        assert subscription.gateway_reference == "session-e2e"
         payload = build_payload(
             order_id=ORDER_ID,
             merchant_order_id=f"payments-sub-{subscription.pk}",
@@ -220,7 +222,7 @@ class TestEndToEnd:
         replay = post_webhook(client, payload)
 
         assert first.status_code == 200
-        assert replay.status_code == 200
+        assert replay.status_code == 409
         assert activate_spy.call_count == 1
         subscription.refresh_from_db()
         assert subscription.status == "completed"
@@ -247,7 +249,7 @@ class TestBoundaries:
     def test_no_concrete_gateway_is_imported(self):
         for module in (webhooks_module, views_module):
             imported = _imported_modules(_tree(module))
-            assert "payments.gateways.paymob" not in imported
+            assert "payments.gateways.kashier" not in imported
 
     def test_activation_only_through_the_sanctioned_function(self):
         webhooks_tree = _tree(webhooks_module)
@@ -284,7 +286,7 @@ class TestBoundaries:
         assert response.status_code == 200
 
     def test_view_is_open_by_design_and_unthrottled(self):
-        view = views_module.PaymobWebhookView
+        view = views_module.KashierWebhookView
         assert view.authentication_classes == []
         assert view.permission_classes == [AllowAny]
         assert view.throttle_classes == []

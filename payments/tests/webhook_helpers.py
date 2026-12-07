@@ -1,89 +1,125 @@
 """
-Part P-090: shared helpers for the webhook tests.
+Part KASH1: shared helpers for the Kashier webhook tests.
 
-sign() is an INDEPENDENT implementation of Paymob's documented HMAC
-(SHA-512 over the concatenated values of HMAC_FIELDS), so the tests do
-not just call the production verifier to produce their own signatures.
+sign() is an INDEPENDENT implementation of Kashier's documented signature
+(sorted data.signatureKeys, only the VALUES RFC-3986-encoded, joined as
+key=value with "&", HMAC-SHA256 hex keyed with the PAYMENT API KEY), so the
+tests do not just call the production verifier to make their own signatures.
+
+build_payload() keeps the argument names the pre-Kashier tests already used
+(success / pending / amount_cents) and maps them onto Kashier's
+{"event": ..., "data": {...}} shape, so the processing tests read the same.
 """
 
 import hashlib
 import hmac
 import json
+from decimal import Decimal
+from urllib.parse import quote
 
-from payments.gateways.paymob import HMAC_FIELDS
 from payments.models import Subscription, Transaction
 from payments.tests.factories import make_subscription
 
-WEBHOOK_URL = "/api/v1/payments/webhook/paymob/"
-SECRET = "test-hmac-secret"
-ORDER_ID = 4778239
-TRANSACTION_ID = 900001
+WEBHOOK_URL = "/api/v1/payments/webhook/kashier/"
+# KASHIER_PAYMENT_API_KEY in tests: it both signs and authorizes.
+SECRET = "test-payment-api-key"
+MID = "MID-TEST-0001"
+TRANSACTION_ID = "txn-900001"
+KASHIER_ORDER_ID = "KASH-ORDER-1"
+ORDER_REFERENCE = "KASH-REF-1"
+# Kept for the older call sites: build_payload(order_id=ORDER_ID).
+ORDER_ID = KASHIER_ORDER_ID
+
+# make_pending_payment() points this at the payment it just created, so the
+# default payload resolves to that subscription without every call site
+# having to pass its id.
+_CURRENT = {"reference": "payments-sub-1"}
+
+SIGNED_KEYS = (
+    "merchantOrderId",
+    "kashierOrderId",
+    "orderReference",
+    "transactionId",
+    "status",
+    "method",
+    "amount",
+    "currency",
+    "transactionResponseCode",
+)
 
 
 def build_payload(
     *,
     transaction_id=TRANSACTION_ID,
-    order_id=ORDER_ID,
-    merchant_order_id="payments-sub-1",
+    order_id=None,
+    merchant_order_id=None,
     success=True,
     pending=False,
     amount_cents=25000,
     currency="EGP",
+    status=None,
+    event="pay",
+    method="card",
+    signature_keys=SIGNED_KEYS,
 ) -> dict:
-    return {
-        "type": "TRANSACTION",
-        "obj": {
-            "id": transaction_id,
-            "pending": pending,
-            "amount_cents": amount_cents,
-            "success": success,
-            "is_auth": False,
-            "is_capture": False,
-            "is_standalone_payment": True,
-            "is_voided": False,
-            "is_refunded": False,
-            "is_3d_secure": True,
-            "integration_id": 111111,
-            "has_parent_transaction": False,
-            "order": {"id": order_id, "merchant_order_id": merchant_order_id},
-            "created_at": "2026-10-02T10:00:00.000000",
-            "currency": currency,
-            "error_occured": False,
-            "owner": 1000,
-            "source_data": {"pan": "2346", "sub_type": "MasterCard", "type": "card"},
-        },
+    if status is None:
+        status = "PENDING" if pending else ("SUCCESS" if success else "FAILURE")
+    if merchant_order_id is None:
+        merchant_order_id = _CURRENT["reference"]
+    data = {
+        "merchantOrderId": MID,
+        "kashierOrderId": KASHIER_ORDER_ID,
+        # Our own ``order`` value comes back here.
+        "orderReference": merchant_order_id,
+        "transactionId": str(transaction_id),
+        "status": status,
+        "method": method,
+        # Kashier's docs are inconsistent about this unit; the helper sends
+        # POUNDS ("250.00") and the tests below also cover piasters.
+        "amount": f"{Decimal(amount_cents) / 100:.2f}",
+        "currency": currency,
+        "transactionResponseCode": "00" if status == "SUCCESS" else "05",
+        "signatureKeys": list(signature_keys),
     }
+    return {"event": event, "data": data}
 
 
-def _signed_text(obj: dict, dotted: str) -> str:
-    value = obj
-    for part in dotted.split("."):
-        value = value.get(part) if isinstance(value, dict) else None
+def _encoded(value) -> str:
     if value is None:
         return ""
     if isinstance(value, bool):
         return "true" if value else "false"
-    return str(value)
+    return quote(str(value), safe="-._~")
 
 
-def sign(payload: dict, secret: str = SECRET) -> str:
-    text = "".join(_signed_text(payload["obj"], f) for f in HMAC_FIELDS)
+def sign(payload: dict, api_key: str = SECRET) -> str:
+    data = payload["data"]
+    keys = sorted(data["signatureKeys"])
+    text = "&".join(f"{key}={_encoded(data.get(key))}" for key in keys)
     return hmac.new(
-        secret.encode("utf-8"), text.encode("utf-8"), hashlib.sha512
+        api_key.encode("utf-8"), text.encode("utf-8"), hashlib.sha256
     ).hexdigest()
 
 
 def post_webhook(client, payload, *, secret=SECRET, hmac_value=None, send_hmac=True):
-    """POST ``payload`` as JSON; the HMAC goes in the ``hmac`` query param."""
+    """POST ``payload`` as JSON with the signature in the x-kashier-signature header."""
     if hmac_value is None:
         hmac_value = sign(payload, secret)
-    url = WEBHOOK_URL + (f"?hmac={hmac_value}" if send_hmac else "")
-    return client.post(url, data=json.dumps(payload), content_type="application/json")
+    headers = {}
+    if send_hmac:
+        headers["HTTP_X_KASHIER_SIGNATURE"] = hmac_value
+    return client.post(
+        WEBHOOK_URL,
+        data=json.dumps(payload),
+        content_type="application/json",
+        **headers,
+    )
 
 
-def make_pending_payment(suffix="a", gateway_reference=str(ORDER_ID)):
-    """A payments.Subscription + pending Transaction, as P-089 leaves them."""
+def make_pending_payment(suffix="a", gateway_reference="session-1"):
+    """A payments.Subscription + pending Transaction, as checkout leaves them."""
     subscription = make_subscription(suffix)
+    _CURRENT["reference"] = f"payments-sub-{subscription.pk}"
     subscription.gateway_reference = gateway_reference
     subscription.save(update_fields=["gateway_reference", "updated_at"])
     txn = Transaction.objects.create(
