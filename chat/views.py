@@ -30,7 +30,7 @@ from chat.serializers import (
     FollowedBusinessSerializer,
     MessageSerializer,
 )
-from chat.services import start_conversation
+from chat.services import ensure_product_intro_message, start_conversation
 from chat.tasks import notify_offline_recipient
 from core.pagination import StandardCursorPagination
 from social.models import Follow
@@ -66,6 +66,77 @@ def _require_participant(conversation_id, user):
         raise PermissionDenied("You are not a participant of this conversation.")
 
 
+def _broadcast_message_and_push(conversation_id, message, sender_id):
+    """
+    Part ORD1 - the best-effort broadcast + offline-push tail of
+    MessageSendView (P-068 broadcast, P-072 push), pulled out into one
+    helper so the product intro message ConversationStartView posts gets
+    exactly the same treatment: the merchant sees it live if the thread is
+    open, and gets the usual push when the app is closed.
+
+    The message is already persisted by the caller, so nothing here may
+    raise: every failure is logged and swallowed, and the caller's HTTP
+    response is unaffected. Returns the serialized message.
+    """
+    # الحفظ خلص بالفعل ونجح — من هنا لغاية آخر الدالة، أي حاجة
+    # تفشل ميرجعش عليها HTTP error ولا يترجع الـ Message تتمسح.
+    response_data = MessageSerializer(message).data
+
+    try:
+        channel_layer = get_channel_layer()
+        async_to_sync(channel_layer.group_send)(
+            f"conversation_{conversation_id}",
+            {
+                "type": "chat.message",
+                "message": response_data,
+            },
+        )
+    except Exception:
+        # عمدًا bare except: أي نوع فشل ممكن يحصل هنا (network,
+        # serialization, layer misconfiguration, mocked failure في
+        # التيست) هو "broadcast فشل" بالنسبة للـ contract بتاع الـ
+        # part ده — والاستجابة الوحيدة المطلوبة هي: سجّل ولا تعمل
+        # أي حاجة تانية. الرسالة هتوصل على أي حال في أول fetch أو
+        # reconnect للـ conversation (P-072).
+        logger.exception(
+            "Best-effort WebSocket broadcast failed for "
+            "conversation_id=%s message_id=%s; message is already "
+            "persisted and the HTTP response is unaffected.",
+            conversation_id,
+            message.id,
+        )
+
+    # Part P-072 — best-effort offline-push dispatch. Runs
+    # regardless of whether the broadcast above succeeded or
+    # failed (the broadcast's own try/except already swallowed
+    # any error), and is itself wrapped the same way: a failure
+    # here must never turn the already-successful 201 into an
+    # error.
+    try:
+        recipient_participant = (
+            ConversationParticipant.objects.filter(conversation_id=conversation_id)
+            .exclude(user_id=sender_id)
+            .first()
+        )
+        if recipient_participant is not None:
+            recipient_id = recipient_participant.user_id
+            is_recipient_online = (
+                cache.get(presence_cache_key(recipient_id)) is not None
+            )
+            if not is_recipient_online:
+                notify_offline_recipient.delay(message.id)
+    except Exception:
+        logger.exception(
+            "Best-effort offline-push dispatch failed for "
+            "conversation_id=%s message_id=%s; message is already "
+            "persisted and the HTTP response is unaffected.",
+            conversation_id,
+            message.id,
+        )
+
+    return response_data
+
+
 class ConversationStartView(APIView):
     """
     POST /api/v1/conversations/start/
@@ -99,6 +170,14 @@ class ConversationStartView(APIView):
     A business that does not exist, is soft-deleted, or whose owner
     account is inactive is a 404 "Business not found." — one message
     for all three, so the response does not reveal which it was.
+
+    Part ORD1: with `product_id`, the same call also leaves a
+    shared-product message in the conversation, sent by the customer —
+    exactly what the product screen's "Message Business" button needs so
+    the merchant sees the product and can record the sale from that
+    message. It is posted once per (conversation, product): a repeat only
+    re-opens the thread, and nothing is posted once that product has an
+    order. The response shape is unchanged.
     """
 
     permission_classes = [IsAuthenticated]
@@ -188,6 +267,19 @@ class ConversationStartView(APIView):
         conversation, created = start_conversation(
             user=request.user, recipient=recipient, product=product
         )
+
+        # Part ORD1: the product the customer tapped "Message Business" on is
+        # posted into the thread as a shared-product message, so the merchant
+        # sees what the conversation is about and can record the sale from
+        # that message (create_order_from_chat only accepts a source message
+        # that shares a Product). Nothing is posted twice for the same
+        # product, and nothing at all once that product has an order.
+        intro_message = ensure_product_intro_message(
+            conversation=conversation, customer=request.user, product=product
+        )
+        if intro_message is not None:
+            _broadcast_message_and_push(conversation.id, intro_message, request.user.id)
+
         return Response(
             ConversationSerializer(conversation).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
@@ -259,59 +351,9 @@ class MessageSendView(APIView):
 
         # الحفظ فوق خلص بالفعل ونجح — من هنا لغاية آخر الدالة، أي حاجة
         # تفشل ميرجعش عليها HTTP error ولا يترجع الـ Message تتمسح.
-        response_data = MessageSerializer(message).data
-
-        try:
-            channel_layer = get_channel_layer()
-            async_to_sync(channel_layer.group_send)(
-                f"conversation_{conversation_id}",
-                {
-                    "type": "chat.message",
-                    "message": response_data,
-                },
-            )
-        except Exception:
-            # عمدًا bare except: أي نوع فشل ممكن يحصل هنا (network,
-            # serialization, layer misconfiguration, mocked failure في
-            # التيست) هو "broadcast فشل" بالنسبة للـ contract بتاع الـ
-            # part ده — والاستجابة الوحيدة المطلوبة هي: سجّل ولا تعمل
-            # أي حاجة تانية. الرسالة هتوصل على أي حال في أول fetch أو
-            # reconnect للـ conversation (P-072).
-            logger.exception(
-                "Best-effort WebSocket broadcast failed for "
-                "conversation_id=%s message_id=%s; message is already "
-                "persisted and the HTTP response is unaffected.",
-                conversation_id,
-                message.id,
-            )
-
-        # Part P-072 — best-effort offline-push dispatch. Runs
-        # regardless of whether the broadcast above succeeded or
-        # failed (the broadcast's own try/except already swallowed
-        # any error), and is itself wrapped the same way: a failure
-        # here must never turn the already-successful 201 into an
-        # error.
-        try:
-            recipient_participant = (
-                ConversationParticipant.objects.filter(conversation_id=conversation_id)
-                .exclude(user_id=request.user.id)
-                .first()
-            )
-            if recipient_participant is not None:
-                recipient_id = recipient_participant.user_id
-                is_recipient_online = (
-                    cache.get(presence_cache_key(recipient_id)) is not None
-                )
-                if not is_recipient_online:
-                    notify_offline_recipient.delay(message.id)
-        except Exception:
-            logger.exception(
-                "Best-effort offline-push dispatch failed for "
-                "conversation_id=%s message_id=%s; message is already "
-                "persisted and the HTTP response is unaffected.",
-                conversation_id,
-                message.id,
-            )
+        response_data = _broadcast_message_and_push(
+            conversation_id, message, request.user.id
+        )
 
         return Response(response_data, status=status.HTTP_201_CREATED)
 
