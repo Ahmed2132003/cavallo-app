@@ -20,7 +20,7 @@ from payments.models import (
     Subscription,
     Transaction,
 )
-from payments.services import _mark_failed, _start_at_gateway
+from payments.services import _mark_failed, _reused_payment, _start_at_gateway
 
 STORAGE_CURRENCY = "EGP"
 _TWO_PLACES = Decimal("0.01")
@@ -92,5 +92,9 @@ def initiate_storage_payment(
             status=STATUS_PENDING,
         )
 
-    payment_url = _start_at_gateway(gateway, subscription, txn)
-    return subscription, payment_url
+    result = _start_at_gateway(gateway, subscription, txn)
+    # Part KASH1: when the gateway handed back an already-open session, the
+    # earlier pending payment is the one that will be activated, so it is the
+    # one to report; the row created by this attempt stays as a trace.
+    payment_of_record = _reused_payment(subscription, result) or subscription
+    return payment_of_record, result["payment_url"]

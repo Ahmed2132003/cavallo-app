@@ -92,11 +92,15 @@ class SubscriptionCheckoutView(APIView):
             )
             raise PaymentServiceUnavailable()
 
+        # Part KASH1: when an already-open session is reused, ``payment`` is
+        # the earlier payment that session belongs to, so the amount comes
+        # from that row rather than from this request's quote.
+        amount, _currency = payment.charge_amount()
         return Response(
             {
                 "payment_id": payment.pk,
                 "checkout_url": checkout_url,
-                "amount_egp": str(quote.amount),
+                "amount_egp": str(amount),
                 # Part KASH1: additive fields, never a replacement for the
                 # two above (the current mobile build reads only those).
                 "session_id": payment.gateway_reference,

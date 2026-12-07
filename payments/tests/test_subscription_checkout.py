@@ -14,6 +14,7 @@ from decimal import Decimal
 from unittest import mock
 
 import pytest
+import responses
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -460,3 +461,126 @@ def test_amount_mismatch_on_a_custom_payment_is_not_activated(
     assert not StorageSubscription.objects.filter(
         business=owner, status="active"
     ).exists()
+
+# ------------------------------------------------- open-session reuse
+# Part KASH1: Kashier keeps ONE open session per merchant, so a second
+# create answers 400 WITH the open sessionUrl. That session belongs to an
+# earlier payment; the webhook activates THAT row, so the earlier row is the
+# one to report and the row this attempt created stays as a pending trace.
+
+SESSIONS_URL = "https://test-api.kashier.io/v3/payment/sessions"
+OPEN_SESSION_ID = "6b17353bbbf05fe9f58d561d"
+OPEN_SESSION_URL = f"https://payments.kashier.io/session/{OPEN_SESSION_ID}?mode=test"
+OPEN_SESSION_BODY = {
+    "error": {"cause": "Session cannot be created"},
+    "messages": {
+        "en": "Sessions cannot be created, another session is opened or paid",
+    },
+    "status": "FAILURE",
+    "sessionUrl": OPEN_SESSION_URL,
+}
+
+
+@pytest.fixture
+def kashier_gateway(settings):
+    """Route the checkout through the REAL Kashier gateway (HTTP mocked)."""
+    settings.PAYMENT_GATEWAY = "payments.gateways.kashier.KashierGateway"
+    settings.KASHIER_MID = "MID-TEST-0001"
+    settings.KASHIER_SECRET_KEY = "test-secret-key"
+    settings.KASHIER_BASE_URL = "https://test-api.kashier.io"
+    settings.KASHIER_REDIRECT_URL = "https://app.example.com/pay/done"
+    settings.KASHIER_WEBHOOK_URL = ""
+
+
+def _pending_payment_with_session(business, session_id=OPEN_SESSION_ID):
+    """A pending payment that already owns the open Kashier session."""
+    payment, _quote = _pay(business, "pro")
+    payment.gateway_reference = session_id
+    payment.save(update_fields=["gateway_reference", "updated_at"])
+    return payment
+
+
+@responses.activate
+def test_a_reused_open_session_reports_the_original_payment(kashier_gateway):
+    make_storage_plan("pro", price_egp="199.00")
+    owner = make_business("owner")
+    original = _pending_payment_with_session(owner)
+    responses.add(
+        responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=400
+    )
+
+    response = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["payment_id"] == original.pk
+    assert body["checkout_url"] == OPEN_SESSION_URL
+    assert body["session_id"] == OPEN_SESSION_ID
+    assert body["amount_egp"] == "199.00"
+    # The newer attempt is left as a pending trace: not deleted, not merged.
+    assert Subscription.objects.filter(business=owner).count() == 2
+    trace = Subscription.objects.filter(business=owner).exclude(pk=original.pk)
+    assert trace.count() == 1
+    assert trace.first().status == "pending"
+    original.refresh_from_db()
+    assert original.status == "pending"
+
+
+@responses.activate
+def test_a_reused_session_of_a_finished_payment_is_not_reused(kashier_gateway):
+    make_storage_plan("pro", price_egp="199.00")
+    owner = make_business("owner")
+    original = _pending_payment_with_session(owner)
+    original.status = "completed"
+    original.save(update_fields=["status", "updated_at"])
+    responses.add(
+        responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=400
+    )
+
+    response = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["payment_id"] != original.pk
+    assert Subscription.objects.get(pk=body["payment_id"]).status == "pending"
+
+
+@responses.activate
+def test_a_fresh_session_still_reports_the_new_payment(kashier_gateway):
+    make_storage_plan("pro", price_egp="199.00")
+    owner = make_business("owner")
+    original = _pending_payment_with_session(owner)
+    responses.add(
+        responses.POST,
+        SESSIONS_URL,
+        json={
+            "status": "CREATED",
+            "_id": "fresh-session-1",
+            "sessionUrl": "https://payments.kashier.io/session/fresh-session-1?mode=test",
+        },
+        status=200,
+    )
+
+    response = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["payment_id"] != original.pk
+    assert body["session_id"] == "fresh-session-1"
+
+
+@responses.activate
+def test_the_storage_service_reports_the_original_payment_on_reuse(kashier_gateway):
+    make_storage_plan("pro", price_egp="199.00")
+    owner = make_business("owner")
+    original = _pending_payment_with_session(owner)
+    responses.add(
+        responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=400
+    )
+
+    payment, payment_url = initiate_storage_payment(
+        owner, quote_storage_plan("pro")
+    )
+
+    assert payment.pk == original.pk
+    assert payment_url == OPEN_SESSION_URL
