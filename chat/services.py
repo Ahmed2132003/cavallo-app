@@ -73,6 +73,50 @@ def start_conversation(*, user, recipient, product=None):
     return conversation, True
 
 
+def ensure_product_intro_message(*, conversation, customer, product):
+    """
+    Part ORD1 - the product message the product screen's "Message Business"
+    button leaves in the thread.
+
+    Without it the customer's interest lives only in a
+    ConversationProductInterest row: the thread opens empty, the merchant
+    cannot tell which product the customer means, and
+    orders.services.create_order_from_chat has no source message to accept
+    (it requires a message that shares a Product).
+
+    Idempotent on purpose, so tapping the button again only re-opens the
+    thread:
+      * a product this conversation already shares is never posted twice;
+      * nothing is posted when an order for that product already exists in
+        this conversation.
+
+    Returns the created Message, or None when nothing was posted (no
+    product given, already shared, or already ordered).
+    """
+    if product is None:
+        return None
+
+    product_ct = ContentType.objects.get_for_model(product)
+    already_shared = Message.objects.filter(
+        conversation=conversation,
+        shared_content_type=product_ct,
+        shared_object_id=product.pk,
+    ).exists()
+    if already_shared:
+        return None
+
+    # Local import: orders.models imports chat.models, and this module is
+    # imported by chat.views while the app registry is being set up.
+    from orders.models import Order
+
+    if Order.objects.filter(conversation=conversation, product=product).exists():
+        return None
+
+    return send_message(
+        conversation=conversation, sender=customer, shared_content=product
+    )
+
+
 def send_message(*, conversation, sender, text="", shared_content=None):
     """
     Save a message from `sender` (must be a participant) and record the
