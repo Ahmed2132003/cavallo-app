@@ -22,7 +22,11 @@ from django.utils import timezone
 
 from analytics import tasks as analytics_tasks
 from analytics.models import BusinessDailyStats
-from analytics.tasks import _default_target_date, compute_daily_stats
+from analytics.tasks import (
+    _default_target_date,
+    _default_target_dates,
+    compute_daily_stats,
+)
 from businesses.models import BusinessProfile
 from businesses.services import create_business_profile
 from categories.models import Category
@@ -282,15 +286,40 @@ class TestTargetDate:
     def test_default_helper_is_yesterday(self):
         assert _default_target_date() == timezone.localdate() - timedelta(days=1)
 
-    def test_default_target_date_is_used_when_none_is_passed(self):
+    def test_default_dates_are_yesterday_and_today(self):
+        today = timezone.localdate()
+
+        assert _default_target_dates() == (today - timedelta(days=1), today)
+
+    def test_no_argument_refreshes_yesterday_and_today(self):
         business = _make_business()
         _follow(business, _at(DAY))
 
         with mock.patch("analytics.tasks._default_target_date", return_value=DAY):
             result = compute_daily_stats()
 
-        assert result["date"] == DAY.isoformat()
+        today = DAY + timedelta(days=1)
+        assert result["date"] == today.isoformat()
+        # The counters count businesses, not business-days.
+        assert result["businesses_processed"] == 1
+        assert result["businesses_failed"] == 0
         assert BusinessDailyStats.objects.get(business=business, date=DAY)
+        # Part AN2: today is rolled up too, so a late event lands on the
+        # next 15-minute run instead of waiting for tomorrow.
+        assert BusinessDailyStats.objects.get(business=business, date=today)
+
+    def test_explicit_date_rolls_up_only_that_day(self):
+        business = _make_business()
+        _follow(business, _at(DAY))
+
+        result = compute_daily_stats(target_date=DAY)
+
+        assert result["date"] == DAY.isoformat()
+        assert result["businesses_processed"] == 1
+        assert BusinessDailyStats.objects.filter(business=business, date=DAY).exists()
+        assert not BusinessDailyStats.objects.filter(
+            business=business, date=DAY + timedelta(days=1)
+        ).exists()
 
     def test_accepts_iso_string_date_like_celery_json(self):
         business = _make_business()
@@ -330,10 +359,10 @@ class TestBeatRegistration:
     def test_task_name(self):
         assert compute_daily_stats.name == "analytics.compute_daily_stats"
 
-    def test_daily_rollup_is_registered_at_0015_utc(self):
+    def test_rollup_is_registered_every_15_minutes(self):
         entry = settings.CELERY_BEAT_SCHEDULE["compute-business-daily-stats"]
         assert entry["task"] == "analytics.compute_daily_stats"
-        assert entry["schedule"] == crontab(hour=0, minute=15)
+        assert entry["schedule"] == crontab(minute="*/15")
 
 
 # ---------------------------------------------------------------------------

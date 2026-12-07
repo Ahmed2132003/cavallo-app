@@ -1,10 +1,16 @@
 """
-Daily analytics rollup — Celery Beat job (Part P-084).
+Analytics rollup — Celery Beat job (Part P-084, Part AN2).
 
-Architecture Section 17: basic analytics are a DAILY ROLLUP, never live
-aggregation on every dashboard request. For every BusinessProfile this
-task aggregates one UTC calendar day of raw activity into a single
+Architecture Section 17: analytics are a ROLLUP, never live aggregation
+on every dashboard request. For every BusinessProfile this task
+aggregates one UTC calendar day of raw activity into a single
 BusinessDailyStats row.
+
+Part AN2: the Beat job runs every 15 minutes and a scheduled run
+refreshes TODAY and YESTERDAY (UTC), so an event that arrives after a
+tick lands on the next one and the current day stays current. An
+explicit ``target_date`` still rolls up exactly that day (management
+commands, backfills, by-hand runs).
 
 Idempotent via update_or_create keyed on (business, date): re-running a
 date refreshes the row instead of duplicating it (Architecture Section 5,
@@ -28,9 +34,10 @@ What is counted (and what is deliberately NOT):
   - average_rating_snapshot (P-093): BusinessProfile.average_rating at the
     moment this task reaches that business. It is a stored POINT-IN-TIME
     SNAPSHOT (so a trend chart can show what the rating was on each past
-    day), never a live join. Timing nuance: the Beat job runs at 00:15 UTC
-    for the previous day, so the value used is the rating as of ~00:15 UTC
-    the next day. Re-running an OLD date (backfill) stores TODAY'S average,
+    day), never a live join. Timing nuance: a scheduled run recomputes
+    yesterday and today every 15 minutes (Part AN2), so a day's snapshot
+    ends up as the rating at the LAST run that covered it, i.e. the end of
+    that UTC day. Re-running an OLD date (backfill) stores TODAY'S average,
     not the historical one: the past cannot be reconstructed.
   - active_products_count / published_posts_count / published_reels_count
     (P-093): catalog totals at task-execution time (snapshots, not
@@ -64,11 +71,27 @@ def _default_target_date():
     return timezone.localdate() - timedelta(days=1)
 
 
+def _default_target_dates():
+    """
+    The UTC days a scheduled (no-argument) run refreshes: yesterday AND
+    today.
+
+    Part AN2: with a 15-minute cadence, today is recomputed all day so an
+    event that arrives after a tick is counted on the next one, and
+    yesterday is kept so the first run after midnight still finishes the
+    day that just ended. Both are idempotent (update_or_create keyed on
+    business + date).
+    """
+    yesterday = _default_target_date()
+    return (yesterday, yesterday + timedelta(days=1))
+
+
 def _resolve_target_date(target_date):
     """
-    Accepts None (-> yesterday), a ``date`` or an ISO ``YYYY-MM-DD`` string
-    (Celery's JSON serializer turns dates into strings). Future dates are
-    rejected: there is no activity to roll up yet.
+    Accepts a ``date`` or an ISO ``YYYY-MM-DD`` string (Celery's JSON
+    serializer turns dates into strings); ``None`` still means yesterday,
+    the scheduled run's own default. Future dates are rejected: there is no
+    activity to roll up yet.
     """
     if target_date is None:
         return _default_target_date()
@@ -124,53 +147,68 @@ def _compute_metrics(business, target_date, post_ct, reel_ct):
 @shared_task(name="analytics.compute_daily_stats", ignore_result=True)
 def compute_daily_stats(target_date=None):
     """
-    Roll up one day of engagement for every BusinessProfile.
+    Roll up engagement for every BusinessProfile.
 
-    ``target_date`` defaults to yesterday (normal daily Beat run); pass an
-    explicit date (or ISO string) for backfill/testing. One business
-    failing is logged and skipped so it cannot block the others.
+    ``target_date`` is unchanged: an explicit date (or ISO string) rolls
+    up exactly that day and nothing else, which is what the management
+    commands, backfills and by-hand runs use. With no argument the
+    scheduled run covers every day in :func:`_default_target_dates`
+    (yesterday and today, UTC).
 
-    Returns {"date", "businesses_processed", "businesses_failed"}.
+    One business failing is logged and skipped so it cannot block the
+    others, and re-running any day is safe: every row is an
+    update_or_create keyed on (business, date) and the BI-02 rollups are
+    rebuilt from raw rows.
+
+    Returns {"date", "businesses_processed", "businesses_failed"} — the
+    same shape as before Part AN2. ``date`` is the last day processed (the
+    explicit date, or today for a scheduled run); the counters count
+    businesses, not business-days, so a scheduled run still reports one
+    number per business.
     """
-    target_date = _resolve_target_date(target_date)
+    if target_date is None:
+        dates = _default_target_dates()
+    else:
+        dates = (_resolve_target_date(target_date),)
+
     post_ct = ContentType.objects.get_for_model(Post)
     reel_ct = ContentType.objects.get_for_model(Reel)
 
-    processed = 0
-    failed = 0
-    for business in BusinessProfile.objects.order_by("pk"):
-        try:
-            metrics = _compute_metrics(business, target_date, post_ct, reel_ct)
-            BusinessDailyStats.objects.update_or_create(
-                business=business, date=target_date, defaults=metrics
-            )
-            processed += 1
-        except Exception:
-            failed += 1
-            logger.exception(
-                "compute_daily_stats failed for business_id=%s date=%s",
-                business.pk,
-                target_date,
-            )
+    processed = set()
+    failed = set()
+    for day in dates:
+        for business in BusinessProfile.objects.order_by("pk"):
+            try:
+                metrics = _compute_metrics(business, day, post_ct, reel_ct)
+                BusinessDailyStats.objects.update_or_create(
+                    business=business, date=day, defaults=metrics
+                )
+                processed.add(business.pk)
+            except Exception:
+                failed.add(business.pk)
+                logger.exception(
+                    "compute_daily_stats failed for business_id=%s date=%s",
+                    business.pk,
+                    day,
+                )
 
-    # Part BI-02: product / content rollups for the SAME day, inside the same
-    # task (no second task). Failure is logged and never touches the
-    # BusinessDailyStats results above. The return value below is unchanged
-    # on purpose (old callers/tests compare it exactly).
-    try:
-        bi_summary = run_bi_rollups(target_date)
-        logger.info(
-            "compute_daily_stats BI-02 rollups date=%s summary=%s",
-            target_date,
-            bi_summary,
-        )
-    except Exception:
-        logger.exception(
-            "compute_daily_stats BI-02 rollups failed for date=%s", target_date
-        )
+        # Part BI-02: product / content rollups for the SAME day, inside the
+        # same task (no second task). Failure is logged and never touches
+        # the BusinessDailyStats results above.
+        try:
+            bi_summary = run_bi_rollups(day)
+            logger.info(
+                "compute_daily_stats BI-02 rollups date=%s summary=%s",
+                day,
+                bi_summary,
+            )
+        except Exception:
+            logger.exception(
+                "compute_daily_stats BI-02 rollups failed for date=%s", day
+            )
 
     return {
-        "date": target_date.isoformat(),
-        "businesses_processed": processed,
-        "businesses_failed": failed,
+        "date": dates[-1].isoformat(),
+        "businesses_processed": len(processed - failed),
+        "businesses_failed": len(failed),
     }

@@ -258,12 +258,15 @@ CELERY_BEAT_SCHEDULE = {
         "task": "stories.expire_stale_stories",
         "schedule": 1200.0,  # every 20 minutes, in seconds
     },
-    # Part P-084. Daily rollup into analytics.BusinessDailyStats of the
-    # PREVIOUS UTC day. 00:15 UTC (CELERY_TIMEZONE = "UTC") so the day has
-    # fully ended. See analytics/tasks.py.
+    # Part P-084, rescheduled by Part AN2. Rollup into
+    # analytics.BusinessDailyStats. Every 15 minutes (CELERY_TIMEZONE =
+    # "UTC"), and a scheduled run now refreshes TODAY as well as
+    # YESTERDAY, so a late event lands within one tick and the current
+    # day stays current. Re-running a day is idempotent (update_or_create
+    # keyed on business + date). See analytics/tasks.py.
     "compute-business-daily-stats": {
         "task": "analytics.compute_daily_stats",
-        "schedule": crontab(hour=0, minute=15),
+        "schedule": crontab(minute="*/15"),
     },
     # Part P-088. Daily Featured-subscription expiry sweep at 00:30 UTC
     # (CELERY_TIMEZONE = "UTC"), shortly after P-084's 00:15 analytics
