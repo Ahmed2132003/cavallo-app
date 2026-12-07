@@ -305,3 +305,68 @@ class TestInterface:
     def test_merchant_reference_shape_is_what_the_webhook_parses(self):
         sub = make_subscription()
         assert merchant_reference(sub) == f"payments-sub-{sub.pk}"
+
+OPEN_SESSION_URL = (
+    "https://payments.kashier.io/session/6b17353bbbf05fe9f58d561d?mode=test"
+)
+# The exact body Kashier returned on the live test when a session was open.
+OPEN_SESSION_BODY = {
+    "error": {"cause": "Session cannot be created"},
+    "messages": {
+        "en": "Sessions cannot be created, another session is opened or paid",
+        "ar": "\u0644\u0627 \u064a\u0645\u0643\u0646 \u0625\u0646\u0634\u0627\u0621 "
+        "\u0627\u0644\u062c\u0644\u0633\u0627\u062a",
+    },
+    "status": "FAILURE",
+    "sessionUrl": OPEN_SESSION_URL,
+}
+
+
+class TestOpenSessionReuse:
+    """
+    Kashier allows ONE open session per merchant: the second create is
+    refused with 400 and the open sessionUrl. That must become the payment
+    URL (a Retry lands on the open page), never a 503.
+    """
+
+    @responses.activate
+    def test_reuses_the_open_session(self, kashier):
+        responses.add(responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=400)
+
+        result = KashierGateway().initiate_payment(make_subscription())
+
+        assert result["payment_url"] == OPEN_SESSION_URL
+        assert result["gateway_reference"] == "6b17353bbbf05fe9f58d561d"
+        assert result["session_id"] == "6b17353bbbf05fe9f58d561d"
+        assert result["reused_open_session"] is True
+
+    @responses.activate
+    def test_an_unparseable_session_id_still_gives_a_reference(self, kashier):
+        body = dict(OPEN_SESSION_BODY, sessionUrl="https://payments.kashier.io/session/")
+        responses.add(responses.POST, SESSIONS_URL, json=body, status=400)
+
+        result = KashierGateway().initiate_payment(make_subscription())
+
+        assert result["payment_url"] == "https://payments.kashier.io/session/"
+        assert result["gateway_reference"]  # services rejects an empty reference
+
+    @responses.activate
+    def test_a_different_400_with_a_session_url_still_raises(self, kashier):
+        body = {
+            "error": {"cause": "Invalid request"},
+            "messages": {"en": "amount is required", "ar": ""},
+            "status": "FAILURE",
+            "sessionUrl": OPEN_SESSION_URL,
+        }
+        responses.add(responses.POST, SESSIONS_URL, json=body, status=400)
+
+        with pytest.raises(PaymentGatewayError):
+            KashierGateway().initiate_payment(make_subscription())
+
+    @responses.activate
+    def test_the_open_session_body_on_another_status_still_raises(self, kashier):
+        responses.add(responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=403)
+
+        with pytest.raises(PaymentGatewayError):
+            KashierGateway().initiate_payment(make_subscription())
+

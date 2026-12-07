@@ -34,7 +34,7 @@ import hmac
 import json
 import logging
 from datetime import timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from django.conf import settings
@@ -122,6 +122,60 @@ def compute_signature(data: dict, keys, api_key: str) -> str:
     ).hexdigest()
 
 
+# Kashier allows ONE open session per merchant: a second create while a
+# session is still open is refused with 400 and this wording, together with
+# the open session's sessionUrl.
+_OPEN_SESSION_PHRASES = ("another session is opened", "session cannot be created")
+
+
+def _json_or_none(response):
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _error_text(body: dict) -> str:
+    parts = []
+    error = body.get("error")
+    if isinstance(error, dict):
+        parts.append(str(error.get("cause") or ""))
+    elif error:
+        parts.append(str(error))
+    messages = body.get("messages")
+    if isinstance(messages, dict):
+        parts.extend(str(value) for value in messages.values())
+    parts.append(str(body.get("message") or ""))
+    return " ".join(parts).lower()
+
+
+def session_id_from_url(session_url: str) -> str:
+    """The session id inside a hosted checkout URL (.../session/<id>?mode=test)."""
+    path = urlsplit(str(session_url)).path.rstrip("/")
+    return path.rsplit("/", 1)[-1] if path else ""
+
+
+def open_session_from_error(status_code, body):
+    """
+    The "one open session per merchant" case, as (payment_url, session_id).
+
+    Kashier answers 400 {"error": {"cause": "Session cannot be created"},
+    "messages": {"en": "Sessions cannot be created, another session is opened
+    or paid"}, "sessionUrl": "<the open session>"}. The user tapping Retry
+    should land on that session, not on a 503, so the caller reuses it.
+    Returns None for any other failure (or when there is no sessionUrl).
+    """
+    if status_code != 400 or not isinstance(body, dict):
+        return None
+    session_url = body.get("sessionUrl")
+    if not isinstance(session_url, str) or not session_url.strip():
+        return None
+    text = _error_text(body)
+    if not any(phrase in text for phrase in _OPEN_SESSION_PHRASES):
+        return None
+    return session_url.strip(), session_id_from_url(session_url)
+
+
 class KashierGateway(PaymentGateway):
     """Kashier (كاشير) hosted payment sessions."""
 
@@ -195,6 +249,22 @@ class KashierGateway(PaymentGateway):
             raise PaymentGatewayError(f"Kashier request failed: {exc}") from exc
 
         if response.status_code not in (200, 201):
+            body = _json_or_none(response)
+            reused = open_session_from_error(response.status_code, body)
+            if reused is not None:
+                payment_url, session_id = reused
+                logger.info(
+                    "Kashier kept an already-open session: status=%s session=%s",
+                    response.status_code,
+                    session_id or "(unparsed)",
+                )
+                return {
+                    "payment_url": payment_url,
+                    # Never empty: services rejects an empty reference.
+                    "gateway_reference": session_id or payment_url,
+                    "session_id": session_id,
+                    "reused_open_session": True,
+                }
             logger.warning(
                 "Kashier create-session failed: status=%s body=%s",
                 response.status_code,

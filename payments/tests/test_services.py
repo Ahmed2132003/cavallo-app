@@ -71,6 +71,40 @@ class TestWithMockedKashier:
         assert body["amount"] == "250.00"
 
     @responses.activate
+    def test_open_session_is_reused_instead_of_failing(self, kashier_settings):
+        # Kashier allows one open session per merchant; a Retry must land on
+        # that session instead of a 503 from the checkout route.
+        responses.add(
+            responses.POST,
+            SESSIONS_URL,
+            json={
+                "error": {"cause": "Session cannot be created"},
+                "messages": {
+                    "en": "Sessions cannot be created, another session is opened "
+                    "or paid",
+                },
+                "status": "FAILURE",
+                "sessionUrl": (
+                    "https://payments.kashier.io/session/"
+                    "6b17353bbbf05fe9f58d561d?mode=test"
+                ),
+            },
+            status=400,
+        )
+        business = make_business()
+        plan = make_plan(price="250.00", currency="EGP")
+
+        url = initiate_subscription_payment(business, plan)
+
+        assert url == (
+            "https://payments.kashier.io/session/6b17353bbbf05fe9f58d561d?mode=test"
+        )
+        sub = Subscription.objects.get()
+        assert sub.status == "pending"
+        assert sub.gateway_reference == "6b17353bbbf05fe9f58d561d"
+        assert Transaction.objects.get().status == "pending"
+
+    @responses.activate
     def test_http_error_marks_rows_failed_and_reraises(self, kashier_settings):
         responses.add(responses.POST, SESSIONS_URL, json={"detail": "x"}, status=500)
         with pytest.raises(PaymentGatewayError):
