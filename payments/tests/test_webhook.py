@@ -1,5 +1,5 @@
 """
-Part KASH1: Kashier webhook signature gate + payload mapping.
+Part XPAY1: XPay webhook signature gate + payload mapping.
 
 The single most important test here: an invalid signature is rejected with
 400 and leaves ZERO side effects, verified by comparing direct DB snapshots
@@ -35,14 +35,14 @@ def client():
 
 @pytest.fixture
 def configured(settings):
-    settings.KASHIER_PAYMENT_API_KEY = SECRET
+    settings.XPAY_WEBHOOK_SECRET = SECRET
     return settings
 
 
 def _tampered_after_signing():
     payload = build_payload()
     signature = sign(payload)
-    payload["data"]["amount"] = "0.01"  # attacker edits the amount
+    payload["data"]["object"]["amountTotal"] = 1  # attacker edits the amount
     return payload, signature
 
 
@@ -74,7 +74,7 @@ class TestInvalidSignatureIsRejectedWithZeroSideEffects:
     def test_unconfigured_key_rejects_even_a_well_formed_signature(
         self, client, settings
     ):
-        settings.KASHIER_PAYMENT_API_KEY = ""
+        settings.XPAY_WEBHOOK_SECRET = ""
         make_pending_payment()
         before = db_snapshot()
         payload = build_payload()
@@ -92,7 +92,7 @@ class TestInvalidSignatureIsRejectedWithZeroSideEffects:
             WEBHOOK_URL,
             data="not json",
             content_type="application/json",
-            HTTP_X_KASHIER_SIGNATURE="abc",
+            HTTP_XPAY_SIGNATURE="abc",
         )
 
         assert response.status_code == 400
@@ -117,13 +117,13 @@ class TestVerifiedPayload:
         self, client, configured
     ):
         payload = build_payload()
-        del payload["data"]["transactionId"]
+        del payload["data"]["object"]["id"]
         response = post_webhook(client, payload)  # correctly signed
         assert response.status_code == 400
 
     def test_gateway_comes_from_the_configured_setting(self, client, settings):
         # FakeGateway accepts only the literal signature "valid": proves the
-        # view goes through get_gateway(), not a hard-wired Kashier.
+        # view goes through get_gateway(), not a hard-wired provider.
         settings.PAYMENT_GATEWAY = "payments.tests.fake_gateway.FakeGateway"
         ok = post_webhook(client, build_payload(), hmac_value="valid")
         bad = post_webhook(client, build_payload(), hmac_value="nope")
@@ -142,8 +142,10 @@ class TestEventMapping:
     def test_extracts_the_fields_we_use(self):
         event = build_webhook_event(self._raw())
         assert event == WebhookEvent(
-            transaction_id="txn-900001",
-            order_id="",
+            transaction_id="cs_test_900001",
+            # The link we created for this checkout is the reference the
+            # payment record holds, so it is the matching key.
+            order_id="plink_test_1",
             merchant_order_id="payments-sub-1",
             success=True,
             pending=False,
@@ -153,35 +155,40 @@ class TestEventMapping:
             currency="EGP",
         )
 
-    def test_pounds_in_the_body_become_piasters(self):
-        payload = build_payload()
-        assert payload["data"]["amount"] == "250.00"
+    def test_amount_total_is_already_in_minor_units(self):
+        payload = build_payload(amount_cents=25000)
+        assert payload["data"]["object"]["amountTotal"] == 25000
         assert build_webhook_event(json.dumps(payload).encode()).amount_cents == 25000
 
-    def test_piasters_in_the_body_are_accepted_too(self):
+    def test_an_unusable_amount_total_becomes_none(self):
         payload = build_payload()
-        payload["data"]["amount"] = "25000"
-        assert build_webhook_event(json.dumps(payload).encode()).amount_cents == 25000
+        payload["data"]["object"]["amountTotal"] = "250.00"
+        assert build_webhook_event(json.dumps(payload).encode()).amount_cents is None
 
     def test_failed_payment_is_not_success(self):
         assert build_webhook_event(self._raw(success=False)).success is False
 
     def test_pending_is_pending(self):
+        # completed + paymentStatus "unpaid": an asynchronous method (Fawry)
+        # the payer has not paid yet.
         assert build_webhook_event(self._raw(pending=True)).pending is True
 
     @pytest.mark.parametrize(
-        "status,flag",
-        [("VOIDED", "is_voided"), ("REFUNDED", "is_refunded")],
+        "event_type",
+        ["checkout.session.async_payment_failed", "checkout.session.expired"],
     )
-    def test_voided_and_refunded(self, status, flag):
-        event = build_webhook_event(self._raw(status=status))
-        assert getattr(event, flag) is True
+    def test_a_final_failure_is_not_pending(self, event_type):
+        event = build_webhook_event(self._raw(success=False, event_type=event_type))
         assert event.success is False
+        assert event.pending is False
 
-    def test_the_event_name_is_not_a_success_signal(self):
-        # event="pay" with status FAILURE must be a failure.
-        event = build_webhook_event(self._raw(event="pay", status="FAILURE"))
+    def test_the_event_name_alone_is_not_a_success_signal(self):
+        # completed with paymentStatus "unpaid" is NOT a success.
+        event = build_webhook_event(
+            self._raw(success=False, event_type="checkout.session.completed")
+        )
         assert event.success is False
+        assert event.pending is True
 
     @pytest.mark.parametrize(
         "raw",

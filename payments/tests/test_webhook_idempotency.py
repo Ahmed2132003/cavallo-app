@@ -45,7 +45,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def configured(settings):
-    settings.KASHIER_PAYMENT_API_KEY = SECRET
+    settings.XPAY_WEBHOOK_SECRET = SECRET
     return settings
 
 
@@ -68,8 +68,9 @@ class TestDuplicateDelivery:
         second = post_webhook(client, payload)
 
         assert first.status_code == 200
-        # Part KASH1: an already-processed event answers 409.
-        assert second.status_code == 409
+        # Part XPAY1: a duplicate is acknowledged with 200 - XPay retries any
+        # non-2xx up to five times, and the event is already applied.
+        assert second.status_code == 200
         assert activate_spy.call_count == 1
         assert FeaturedSubscription.objects.count() == 1
         assert Transaction.objects.count() == 1
@@ -84,7 +85,7 @@ class TestDuplicateDelivery:
 
         response = post_webhook(client, payload)
 
-        assert response.status_code == 409
+        assert response.status_code == 200
         assert db_snapshot() == before
         featured.refresh_from_db()
         assert featured.expires_at == expires_before
@@ -96,7 +97,7 @@ class TestDuplicateDelivery:
 
         statuses = [post_webhook(client, payload).status_code for _ in range(5)]
 
-        assert statuses == [200] + [409] * 4
+        assert statuses == [200] * 5
         assert activate_spy.call_count == 1
         assert FeaturedSubscription.objects.count() == 1
 
@@ -110,7 +111,7 @@ class TestDuplicateDelivery:
 
         response = post_webhook(client, payload)
 
-        assert response.status_code == 409
+        assert response.status_code == 200
         assert activate_spy.call_count == 1
         business.refresh_from_db()
         assert business.is_featured is False
@@ -192,19 +193,27 @@ class TestEndToEnd:
     def test_initiate_then_signed_webhook_activates_once(
         self, client, settings, activate_spy
     ):
-        settings.KASHIER_MID = "MID-TEST-0001"
-        settings.KASHIER_PAYMENT_API_KEY = "test-payment-api-key"
-        settings.KASHIER_SECRET_KEY = "test-secret-key"
-        settings.KASHIER_BASE_URL = "https://test-api.kashier.io"
+        settings.XPAY_SECRET_KEY = "sk_test_e2e"
+        settings.XPAY_BASE_URL = "https://api.xpay.app"
+        settings.XPAY_REDIRECT_URL = "https://app.example.com/pay/done"
+        settings.XPAY_CANCEL_URL = ""
+        settings.XPAY_TIMEOUT_SECONDS = 5
+        settings.XPAY_LINK_TTL_MINUTES = 30
+        settings.XPAY_PRODUCT_NAME = "Cavallo subscription"
+        responses.add(
+            responses.POST, "https://api.xpay.app/products", json={"id": "prod_e2e"}
+        )
+        responses.add(
+            responses.POST, "https://api.xpay.app/prices", json={"id": "price_e2e"}
+        )
         responses.add(
             responses.POST,
-            "https://test-api.kashier.io/v3/payment/sessions",
+            "https://api.xpay.app/payment-links",
             json={
-                "status": "CREATED",
-                "_id": "session-e2e",
-                "sessionUrl": "https://test-api.kashier.io/pay/session-e2e",
+                "id": "plink_test_e2e",
+                "url": "https://checkout.xpay.app/p/plink_test_e2e",
             },
-            status=200,
+            status=201,
         )
         business = make_business("e2e")
         plan = make_plan()
@@ -212,9 +221,9 @@ class TestEndToEnd:
         initiate_subscription_payment(business, plan)
 
         subscription = Subscription.objects.get(business=business)
-        assert subscription.gateway_reference == "session-e2e"
+        assert subscription.gateway_reference == "plink_test_e2e"
         payload = build_payload(
-            order_id=ORDER_ID,
+            order_id="plink_test_e2e",
             merchant_order_id=f"payments-sub-{subscription.pk}",
         )
 
@@ -222,7 +231,7 @@ class TestEndToEnd:
         replay = post_webhook(client, payload)
 
         assert first.status_code == 200
-        assert replay.status_code == 409
+        assert replay.status_code == 200
         assert activate_spy.call_count == 1
         subscription.refresh_from_db()
         assert subscription.status == "completed"
@@ -249,7 +258,7 @@ class TestBoundaries:
     def test_no_concrete_gateway_is_imported(self):
         for module in (webhooks_module, views_module):
             imported = _imported_modules(_tree(module))
-            assert "payments.gateways.kashier" not in imported
+            assert "payments.gateways.xpay" not in imported
 
     def test_activation_only_through_the_sanctioned_function(self):
         webhooks_tree = _tree(webhooks_module)
@@ -286,7 +295,7 @@ class TestBoundaries:
         assert response.status_code == 200
 
     def test_view_is_open_by_design_and_unthrottled(self):
-        view = views_module.KashierWebhookView
+        view = views_module.XPayWebhookView
         assert view.authentication_classes == []
         assert view.permission_classes == [AllowAny]
         assert view.throttle_classes == []

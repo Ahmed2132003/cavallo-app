@@ -1,7 +1,7 @@
 """
 Part P-090 (STEP 2): processing of a signature-VERIFIED payment webhook.
 
-Only called by payments.views.KashierWebhookView AFTER the signature has
+Only called by payments.views.XPayWebhookView AFTER the signature has
 been verified. It never sees an unverified payload.
 
 Rules:
@@ -51,7 +51,8 @@ OUTCOME_IGNORED = "ignored"
 OUTCOME_UNMATCHED = "unmatched"
 OUTCOME_REJECTED = "rejected_mismatch"
 
-# The ``order`` reference set by KashierGateway.build_session_body().
+# The reference set by XPayGateway.build_link_body()
+# (``metadata.merchantOrderId``).
 _MERCHANT_REF = re.compile(r"payments-sub-(\d+)")
 
 

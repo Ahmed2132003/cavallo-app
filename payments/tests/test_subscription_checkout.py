@@ -48,7 +48,7 @@ class FailingGateway(FakeGateway):
 
 @pytest.fixture(autouse=True)
 def _webhook_secret(settings):
-    settings.KASHIER_PAYMENT_API_KEY = SECRET
+    settings.XPAY_WEBHOOK_SECRET = SECRET
 
 
 @pytest.fixture
@@ -414,8 +414,8 @@ def test_duplicate_webhook_does_not_activate_twice(storage_spy):
     second = post_webhook(APIClient(), payload)
 
     assert first.status_code == 200
-    # Part KASH1: an already-processed event answers 409.
-    assert second.status_code == 409
+    # Part XPAY1: a duplicate is acknowledged with 200 (XPay retries non-2xx).
+    assert second.status_code == 200
     assert storage_spy.call_count == 1
     assert (
         StorageSubscription.objects.get(business=owner).current_period_end
@@ -449,8 +449,8 @@ def test_amount_mismatch_on_a_custom_payment_is_not_activated(
     owner = make_business("owner")
     payment, quote = _pay(owner, "infinity", 20)  # server amount: 630.00
     payload = _payload(payment, quote)
-    # A different amount, in pounds like Kashier sends it.
-    payload["data"]["amount"] = f"{wrong_cents / 100:.2f}"
+    # A different amount, in the minor units XPay sends.
+    payload["data"]["object"]["amountTotal"] = wrong_cents
 
     response = post_webhook(APIClient(), payload)
 
@@ -462,125 +462,57 @@ def test_amount_mismatch_on_a_custom_payment_is_not_activated(
         business=owner, status="active"
     ).exists()
 
-# ------------------------------------------------- open-session reuse
-# Part KASH1: Kashier keeps ONE open session per merchant, so a second
-# create answers 400 WITH the open sessionUrl. That session belongs to an
-# earlier payment; the webhook activates THAT row, so the earlier row is the
-# one to report and the row this attempt created stays as a pending trace.
+# ------------------------------------------------- one link per attempt
+# Part XPAY1: every checkout attempt creates its own XPay product, price and
+# payment link, so there is no shared gateway object to reuse: the row this
+# request created is always the payment of record.
 
-SESSIONS_URL = "https://test-api.kashier.io/v3/payment/sessions"
-OPEN_SESSION_ID = "6b17353bbbf05fe9f58d561d"
-OPEN_SESSION_URL = f"https://payments.kashier.io/session/{OPEN_SESSION_ID}?mode=test"
-OPEN_SESSION_BODY = {
-    "error": {"cause": "Session cannot be created"},
-    "messages": {
-        "en": "Sessions cannot be created, another session is opened or paid",
-    },
-    "status": "FAILURE",
-    "sessionUrl": OPEN_SESSION_URL,
-}
+XPAY_PRODUCTS_URL = "https://api.xpay.app/products"
+XPAY_PRICES_URL = "https://api.xpay.app/prices"
+XPAY_LINKS_URL = "https://api.xpay.app/payment-links"
 
 
 @pytest.fixture
-def kashier_gateway(settings):
-    """Route the checkout through the REAL Kashier gateway (HTTP mocked)."""
-    settings.PAYMENT_GATEWAY = "payments.gateways.kashier.KashierGateway"
-    settings.KASHIER_MID = "MID-TEST-0001"
-    settings.KASHIER_SECRET_KEY = "test-secret-key"
-    settings.KASHIER_BASE_URL = "https://test-api.kashier.io"
-    settings.KASHIER_REDIRECT_URL = "https://app.example.com/pay/done"
-    settings.KASHIER_WEBHOOK_URL = ""
+def xpay_gateway(settings):
+    """Route the checkout through the REAL XPay gateway (HTTP mocked)."""
+    settings.PAYMENT_GATEWAY = "payments.gateways.xpay.XPayGateway"
+    settings.XPAY_SECRET_KEY = "sk_test_key"
+    settings.XPAY_BASE_URL = "https://api.xpay.app"
+    settings.XPAY_REDIRECT_URL = "https://app.example.com/pay/done"
+    settings.XPAY_CANCEL_URL = ""
+    settings.XPAY_TIMEOUT_SECONDS = 5
+    settings.XPAY_LINK_TTL_MINUTES = 30
+    settings.XPAY_PRODUCT_NAME = "Cavallo subscription"
 
 
-def _pending_payment_with_session(business, session_id=OPEN_SESSION_ID):
-    """A pending payment that already owns the open Kashier session."""
-    payment, _quote = _pay(business, "pro")
-    payment.gateway_reference = session_id
-    payment.save(update_fields=["gateway_reference", "updated_at"])
-    return payment
-
-
-@responses.activate
-def test_a_reused_open_session_reports_the_original_payment(kashier_gateway):
-    make_storage_plan("pro", price_egp="199.00")
-    owner = make_business("owner")
-    original = _pending_payment_with_session(owner)
-    responses.add(
-        responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=400
-    )
-
-    response = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
-
-    assert response.status_code == 201
-    body = response.json()
-    assert body["payment_id"] == original.pk
-    assert body["checkout_url"] == OPEN_SESSION_URL
-    assert body["session_id"] == OPEN_SESSION_ID
-    assert body["amount_egp"] == "199.00"
-    # The newer attempt is left as a pending trace: not deleted, not merged.
-    assert Subscription.objects.filter(business=owner).count() == 2
-    trace = Subscription.objects.filter(business=owner).exclude(pk=original.pk)
-    assert trace.count() == 1
-    assert trace.first().status == "pending"
-    original.refresh_from_db()
-    assert original.status == "pending"
-
-
-@responses.activate
-def test_a_reused_session_of_a_finished_payment_is_not_reused(kashier_gateway):
-    make_storage_plan("pro", price_egp="199.00")
-    owner = make_business("owner")
-    original = _pending_payment_with_session(owner)
-    original.status = "completed"
-    original.save(update_fields=["status", "updated_at"])
-    responses.add(
-        responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=400
-    )
-
-    response = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
-
-    assert response.status_code == 201
-    body = response.json()
-    assert body["payment_id"] != original.pk
-    assert Subscription.objects.get(pk=body["payment_id"]).status == "pending"
-
-
-@responses.activate
-def test_a_fresh_session_still_reports_the_new_payment(kashier_gateway):
-    make_storage_plan("pro", price_egp="199.00")
-    owner = make_business("owner")
-    original = _pending_payment_with_session(owner)
+def _add_link_chain(link_id):
+    responses.add(responses.POST, XPAY_PRODUCTS_URL, json={"id": f"prod_{link_id}"})
+    responses.add(responses.POST, XPAY_PRICES_URL, json={"id": f"price_{link_id}"})
     responses.add(
         responses.POST,
-        SESSIONS_URL,
-        json={
-            "status": "CREATED",
-            "_id": "fresh-session-1",
-            "sessionUrl": "https://payments.kashier.io/session/fresh-session-1?mode=test",
-        },
-        status=200,
+        XPAY_LINKS_URL,
+        json={"id": link_id, "url": f"https://checkout.xpay.app/p/{link_id}"},
+        status=201,
     )
-
-    response = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
-
-    assert response.status_code == 201
-    body = response.json()
-    assert body["payment_id"] != original.pk
-    assert body["session_id"] == "fresh-session-1"
 
 
 @responses.activate
-def test_the_storage_service_reports_the_original_payment_on_reuse(kashier_gateway):
+def test_each_checkout_attempt_gets_its_own_link(xpay_gateway):
     make_storage_plan("pro", price_egp="199.00")
     owner = make_business("owner")
-    original = _pending_payment_with_session(owner)
-    responses.add(
-        responses.POST, SESSIONS_URL, json=OPEN_SESSION_BODY, status=400
-    )
 
-    payment, payment_url = initiate_storage_payment(
-        owner, quote_storage_plan("pro")
-    )
+    _add_link_chain("plink_test_first")
+    first = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
+    _add_link_chain("plink_test_second")
+    second = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
 
-    assert payment.pk == original.pk
-    assert payment_url == OPEN_SESSION_URL
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["payment_id"] != second.json()["payment_id"]
+    assert first.json()["session_id"] == "plink_test_first"
+    assert second.json()["session_id"] == "plink_test_second"
+    assert (
+        first.json()["checkout_url"] == "https://checkout.xpay.app/p/plink_test_first"
+    )
+    assert first.json()["gateway"] == "xpay"
+    assert first.json()["amount_egp"] == "199.00"

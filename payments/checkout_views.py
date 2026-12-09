@@ -1,12 +1,13 @@
 """
-BE-07: storage-plan checkout over the configured gateway (Kashier, Part
-KASH1) via the PaymentGateway interface.
+BE-07: storage-plan checkout over the configured gateway (XPay, Part
+XPAY1) via the PaymentGateway interface.
 
 POST /api/v1/payments/subscriptions/checkout/
      body {"plan": "<plan code>", "gb": <number, custom plan only>}
   -> 201 {"payment_id", "checkout_url", "amount_egp",
           "session_id", "gateway"}
-     checkout_url is the gateway-hosted page (Kashier: sessionUrl);
+     checkout_url is the gateway-hosted page (XPay: the payment link's
+     https://checkout.xpay.app/p/<id> URL);
      session_id and gateway are ADDITIVE (Part KASH1) - the existing
      mobile build only reads payment_id + checkout_url.
 GET  /api/v1/payments/subscriptions/checkout/<payment_id>/status/
@@ -92,9 +93,6 @@ class SubscriptionCheckoutView(APIView):
             )
             raise PaymentServiceUnavailable()
 
-        # Part KASH1: when an already-open session is reused, ``payment`` is
-        # the earlier payment that session belongs to, so the amount comes
-        # from that row rather than from this request's quote.
         amount, _currency = payment.charge_amount()
         return Response(
             {
@@ -103,6 +101,7 @@ class SubscriptionCheckoutView(APIView):
                 "amount_egp": str(amount),
                 # Part KASH1: additive fields, never a replacement for the
                 # two above (the current mobile build reads only those).
+                # XPay fills gateway_reference with the payment link id.
                 "session_id": payment.gateway_reference,
                 "gateway": get_gateway().name,
             },

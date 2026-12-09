@@ -590,32 +590,32 @@ CHAT_VIDEO_MAX_MB = env.int("CHAT_VIDEO_MAX_MB", default=1024)
 FCM_PROJECT_ID = env("FCM_PROJECT_ID", default="")
 FCM_SERVICE_ACCOUNT_JSON_PATH = env("FCM_SERVICE_ACCOUNT_JSON_PATH", default="")
 
-# Part KASH1: payments. The gateway is chosen by a dotted path so the
-# provider can be swapped without touching calling code. Kashier values
-# stay blank until Ahmed pastes his test-mode credentials (architecture
-# Section 7 item 3); blank means KashierGateway.initiate_payment() raises
-# PaymentGatewayError and every webhook is rejected.
-PAYMENT_GATEWAY = env(
-    "PAYMENT_GATEWAY", default="payments.gateways.kashier.KashierGateway"
-)
-# Dashboard "Account details" merchant id, sent as merchantId.
-KASHIER_MID = env("KASHIER_MID", default="")
-# Integrations -> Payment API key. Signs webhooks AND goes in the api-key header.
-KASHIER_PAYMENT_API_KEY = env("KASHIER_PAYMENT_API_KEY", default="")
-# Secret keys -> "Payment sessions: Write". Authorization header only.
-KASHIER_SECRET_KEY = env("KASHIER_SECRET_KEY", default="")
-# Test host until the live account is approved.
-KASHIER_BASE_URL = env("KASHIER_BASE_URL", default="https://test-api.kashier.io")
-# Where Kashier posts the payment result / sends the payer afterwards.
-KASHIER_WEBHOOK_URL = env("KASHIER_WEBHOOK_URL", default="")
-KASHIER_REDIRECT_URL = env("KASHIER_REDIRECT_URL", default="")
-KASHIER_TIMEOUT_SECONDS = env.int("KASHIER_TIMEOUT_SECONDS", default=15)
-# How long a hosted payment page stays payable.
-KASHIER_SESSION_TTL_MINUTES = env.int("KASHIER_SESSION_TTL_MINUTES", default=30)
-KASHIER_MAX_FAILURE_ATTEMPTS = env.int("KASHIER_MAX_FAILURE_ATTEMPTS", default=3)
-# Checkout page language and the methods the hosted page may offer.
-KASHIER_DISPLAY_LANGUAGE = env("KASHIER_DISPLAY_LANGUAGE", default="ar")
-KASHIER_ALLOWED_METHODS = env("KASHIER_ALLOWED_METHODS", default="card,wallet")
+# Part XPAY1: payments. The gateway is chosen by a dotted path so the
+# provider can be swapped without touching calling code. XPay values stay
+# blank until the test-mode credentials exist (architecture Section 7 item
+# 3); blank means XPayGateway.initiate_payment() raises PaymentGatewayError
+# and every webhook is rejected.
+PAYMENT_GATEWAY = env("PAYMENT_GATEWAY", default="payments.gateways.xpay.XPayGateway")
+# Dashboard -> Developer -> API Keys: "sk_test_..." in test mode,
+# "sk_live_..." once the account is approved for live payments. Server-side
+# only; never in the app.
+XPAY_SECRET_KEY = env("XPAY_SECRET_KEY", default="")
+# Dashboard -> Developers -> Webhooks -> the endpoint's signing secret
+# ("whsec_..."). XPay shows it once, when the endpoint is created.
+XPAY_WEBHOOK_SECRET = env("XPAY_WEBHOOK_SECRET", default="")
+# Same host for test and live; the key's prefix decides the mode.
+XPAY_BASE_URL = env("XPAY_BASE_URL", default="https://api.xpay.app")
+# Where the payer lands after a successful payment. Blank = XPay's own
+# confirmation page (no return page needed to take a payment).
+XPAY_REDIRECT_URL = env("XPAY_REDIRECT_URL", default="")
+# Optional: where XPay sends the payer when an attempt fails on its page
+# (declined card, rejected 3DS, local-method timeout).
+XPAY_CANCEL_URL = env("XPAY_CANCEL_URL", default="")
+XPAY_TIMEOUT_SECONDS = env.int("XPAY_TIMEOUT_SECONDS", default=15)
+# How long a payment link stays payable.
+XPAY_LINK_TTL_MINUTES = env.int("XPAY_LINK_TTL_MINUTES", default=30)
+# Name prefix of the per-checkout product a payment link's price hangs on.
+XPAY_PRODUCT_NAME = env("XPAY_PRODUCT_NAME", default="Cavallo subscription")
 
 # ---------------------------------------------------------------------------
 # Part BE-03 - Infinity (custom storage plan) pricing (D4 / D4b). Read at call

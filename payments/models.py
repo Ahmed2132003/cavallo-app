@@ -67,8 +67,8 @@ class Subscription(TimestampedModel):
         choices=STATUS_CHOICES,
         default=STATUS_PENDING,
     )
-    # The gateway's own reference for this attempt (for Kashier: the
-    # payment session _id). Blank until the gateway assigns one.
+    # The gateway's own reference for this attempt (for XPay: the payment
+    # link id, "plink_..."). Blank until the gateway assigns one.
     gateway_reference = models.CharField(
         max_length=100,
         blank=True,

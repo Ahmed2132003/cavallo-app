@@ -2,7 +2,7 @@
 P-096 (step 3) permission sweep for the payments app.
 
 Routes: POST /api/v1/payments/initiate/ (authenticated Business owner)
-and POST /api/v1/payments/webhook/kashier/ (called by the gateway, so
+and POST /api/v1/payments/webhook/xpay/ (called by the gateway, so
 unauthenticated BY NECESSITY and secured by the HMAC signature instead).
 
 Initiate:
@@ -58,7 +58,7 @@ INITIATE_URL = "/api/v1/payments/initiate/"
 
 @pytest.fixture(autouse=True)
 def _webhook_secret(settings):
-    settings.KASHIER_PAYMENT_API_KEY = SECRET
+    settings.XPAY_WEBHOOK_SECRET = SECRET
 
 
 @pytest.fixture

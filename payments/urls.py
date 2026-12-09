@@ -1,7 +1,7 @@
 """
 Payments URLs, mounted at api/v1/payments/ in config/urls.py.
 
-* webhook/kashier/ (Part KASH1): called by the gateway, unauthenticated by
+* webhook/xpay/ (Part XPAY1): called by the gateway, unauthenticated by
   necessity, secured by signature verification (payments/views.py).
 * initiate/ (Part P-092): called by the Web Dashboard on behalf of an
   authenticated Business owner (payments/initiate_views.py).
@@ -14,13 +14,13 @@ from payments.checkout_views import (
     SubscriptionCheckoutView,
 )
 from payments.initiate_views import PaymentInitiateView
-from payments.views import KashierWebhookView
+from payments.views import XPayWebhookView
 
 urlpatterns = [
     path(
-        "webhook/kashier/",
-        KashierWebhookView.as_view(),
-        name="kashier-webhook",
+        "webhook/xpay/",
+        XPayWebhookView.as_view(),
+        name="xpay-webhook",
     ),
     path("initiate/", PaymentInitiateView.as_view(), name="payment-initiate"),
     # BE-07: storage-plan checkout + polling (merchants only).

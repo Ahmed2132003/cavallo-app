@@ -1,51 +1,35 @@
 """
-Part KASH1: shared helpers for the Kashier webhook tests.
+Part XPAY1: shared helpers for the XPay webhook tests.
 
-sign() is an INDEPENDENT implementation of Kashier's documented signature
-(sorted data.signatureKeys, only the VALUES RFC-3986-encoded, joined as
-key=value with "&", HMAC-SHA256 hex keyed with the PAYMENT API KEY), so the
-tests do not just call the production verifier to make their own signatures.
+sign() is an INDEPENDENT implementation of XPay's documented signature
+recipe ("<t>." + raw body, HMAC-SHA256 hex, keyed with the endpoint's
+``whsec_...`` secret), so the tests do not just call the production verifier
+to make their own signatures.
 
-build_payload() keeps the argument names the pre-Kashier tests already used
-(success / pending / amount_cents) and maps them onto Kashier's
-{"event": ..., "data": {...}} shape, so the processing tests read the same.
+build_payload() keeps the argument names the earlier webhook tests already
+used (success / pending / amount_cents) and maps them onto XPay's Checkout
+Session event shape, so the processing tests read the same.
 """
 
 import hashlib
 import hmac
 import json
-from decimal import Decimal
-from urllib.parse import quote
+import time
 
 from payments.models import Subscription, Transaction
 from payments.tests.factories import make_subscription
 
-WEBHOOK_URL = "/api/v1/payments/webhook/kashier/"
-# KASHIER_PAYMENT_API_KEY in tests: it both signs and authorizes.
-SECRET = "test-payment-api-key"
-MID = "MID-TEST-0001"
-TRANSACTION_ID = "txn-900001"
-KASHIER_ORDER_ID = "KASH-ORDER-1"
-ORDER_REFERENCE = "KASH-REF-1"
-# Kept for the older call sites: build_payload(order_id=ORDER_ID).
-ORDER_ID = KASHIER_ORDER_ID
+WEBHOOK_URL = "/api/v1/payments/webhook/xpay/"
+# XPAY_WEBHOOK_SECRET in tests: the endpoint's signing secret.
+SECRET = "whsec_test_secret"
+TRANSACTION_ID = "cs_test_900001"
+ORDER_ID = "plink_test_1"
+MERCHANT_ID = "merchant-test-1"
 
-# make_pending_payment() points this at the payment it just created, so the
+# make_pending_payment() points these at the payment it just created, so the
 # default payload resolves to that subscription without every call site
 # having to pass its id.
-_CURRENT = {"reference": "payments-sub-1"}
-
-SIGNED_KEYS = (
-    "merchantOrderId",
-    "kashierOrderId",
-    "orderReference",
-    "transactionId",
-    "status",
-    "method",
-    "amount",
-    "currency",
-    "transactionResponseCode",
-)
+_CURRENT = {"reference": "payments-sub-1", "link": ORDER_ID}
 
 
 def build_payload(
@@ -57,71 +41,92 @@ def build_payload(
     pending=False,
     amount_cents=25000,
     currency="EGP",
+    event_type=None,
     status=None,
-    event="pay",
-    method="card",
-    signature_keys=SIGNED_KEYS,
+    method=None,
+    signature_keys=None,
 ) -> dict:
-    if status is None:
-        status = "PENDING" if pending else ("SUCCESS" if success else "FAILURE")
+    """
+    A Checkout Session event body.
+
+    ``status``, ``method`` and ``signature_keys`` are accepted and ignored:
+    they belonged to the previous provider's payload and some call sites
+    still pass them.
+    """
+    if order_id is None:
+        order_id = _CURRENT["link"]
     if merchant_order_id is None:
         merchant_order_id = _CURRENT["reference"]
-    data = {
-        "merchantOrderId": MID,
-        "kashierOrderId": KASHIER_ORDER_ID,
-        # Our own ``order`` value comes back here.
-        "orderReference": merchant_order_id,
-        "transactionId": str(transaction_id),
-        "status": status,
-        "method": method,
-        # Kashier's docs are inconsistent about this unit; the helper sends
-        # POUNDS ("250.00") and the tests below also cover piasters.
-        "amount": f"{Decimal(amount_cents) / 100:.2f}",
+
+    if event_type is None:
+        event_type = (
+            "checkout.session.completed"
+            if (success or pending)
+            else "checkout.session.async_payment_failed"
+        )
+
+    session = {
+        "id": str(transaction_id),
+        "object": "checkout.session",
+        "status": "complete",
+        "paymentStatus": "paid" if (success and not pending) else "unpaid",
+        # XPay speaks minor units: 25000 piasters = 250.00 EGP.
+        "amountTotal": amount_cents,
         "currency": currency,
-        "transactionResponseCode": "00" if status == "SUCCESS" else "05",
-        "signatureKeys": list(signature_keys),
+        "paymentLinkId": order_id,
+        "metadata": {"merchantOrderId": merchant_order_id},
+        "paymentIntent": None,
+        "livemode": False,
     }
-    return {"event": event, "data": data}
+    return {
+        "id": "evt_test_1",
+        "object": "event",
+        "type": event_type,
+        "data": {"object": session},
+    }
 
 
-def _encoded(value) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return quote(str(value), safe="-._~")
+def encode(payload: dict) -> bytes:
+    """The one serialization both the signer and the POST use."""
+    return json.dumps(payload).encode()
 
 
-def sign(payload: dict, api_key: str = SECRET) -> str:
-    data = payload["data"]
-    keys = sorted(data["signatureKeys"])
-    text = "&".join(f"{key}={_encoded(data.get(key))}" for key in keys)
-    return hmac.new(
-        api_key.encode("utf-8"), text.encode("utf-8"), hashlib.sha256
-    ).hexdigest()
+def sign_body(body: bytes, secret: str = SECRET, timestamp=None) -> str:
+    """The XPay-Signature header value for these exact bytes."""
+    if timestamp is None:
+        timestamp = int(time.time())
+    signed = f"{timestamp}.".encode() + body
+    digest = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
+    return f"t={timestamp},v1={digest}"
+
+
+def sign(payload: dict, secret: str = SECRET, timestamp=None) -> str:
+    return sign_body(encode(payload), secret, timestamp)
 
 
 def post_webhook(client, payload, *, secret=SECRET, hmac_value=None, send_hmac=True):
-    """POST ``payload`` as JSON with the signature in the x-kashier-signature header."""
+    """POST ``payload`` as JSON with the signature in the XPay-Signature header."""
+    body = encode(payload)
     if hmac_value is None:
-        hmac_value = sign(payload, secret)
+        hmac_value = sign_body(body, secret)
     headers = {}
     if send_hmac:
-        headers["HTTP_X_KASHIER_SIGNATURE"] = hmac_value
+        headers["HTTP_XPAY_SIGNATURE"] = hmac_value
     return client.post(
         WEBHOOK_URL,
-        data=json.dumps(payload),
+        data=body,
         content_type="application/json",
         **headers,
     )
 
 
-def make_pending_payment(suffix="a", gateway_reference="session-1"):
+def make_pending_payment(suffix="a", gateway_reference=ORDER_ID):
     """A payments.Subscription + pending Transaction, as checkout leaves them."""
     subscription = make_subscription(suffix)
     _CURRENT["reference"] = f"payments-sub-{subscription.pk}"
     subscription.gateway_reference = gateway_reference
     subscription.save(update_fields=["gateway_reference", "updated_at"])
+    _CURRENT["link"] = gateway_reference
     txn = Transaction.objects.create(
         subscription=subscription,
         transaction_id=None,

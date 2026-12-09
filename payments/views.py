@@ -1,34 +1,35 @@
 """
-Part KASH1: Kashier payment webhook.
+Part XPAY1: XPay payment webhook.
 
-POST /api/v1/payments/webhook/kashier/
+POST /api/v1/payments/webhook/xpay/
 
 SECURITY MODEL (architecture Section 28 "webhook spoofing", Section 5
 rule 11): this endpoint is unauthenticated BY NECESSITY (the gateway
 cannot carry a user's JWT), so its whole security rests on verifying the
 gateway's signature before trusting anything in the payload.
 
-* The signature (``x-kashier-signature`` header) is verified FIRST, on the
-  raw request body, through the configured gateway (get_gateway(), never a
-  concrete provider import). Failure -> HTTP 400 immediately; the payload
-  is not used.
-* Only the fields listed in ``data.signatureKeys`` are acted on: the
-  signature covers exactly those, so anything outside them is ignored.
-* ``event`` is the OPERATION (pay, refund, void, ...), not a success flag.
-  The outcome is ``data.status`` (SUCCESS / FAILURE / PENDING).
+* The signature (``XPay-Signature`` header, "t=<unix>,v1=<hex>") is verified
+  FIRST, on the raw request body, through the configured gateway
+  (get_gateway(), never a concrete provider import). Failure -> HTTP 400
+  immediately; the payload is not used. The signature covers the timestamp
+  plus the raw bytes, so a re-serialized body will not verify.
+* Only the four Checkout Session events are acted on. Every other event type
+  (payment_intent.*, charge.*, refund.*, customer.*) is acknowledged with
+  200 and ignored: they carry nothing this app applies, and a non-2xx would
+  make XPay retry a delivery we would never use.
 * CSRF: DRF's APIView is csrf_exempt, and with no authentication classes
   there is no session auth that could re-enable the check.
 
 Once verified and parsed, the event is handed to
 payments.webhooks.process_webhook_event(): idempotency, atomic updates
 and activation through monetization.services.activate_subscription().
-That processing logic is shared with the reconciliation job and is
-unchanged by this part.
+That processing logic is shared with the reconciliation job.
 
-Answers: 400 unverifiable/unusable payload, 409 when the event was
-already processed (Kashier's idempotency contract: transactionId+status),
-200 for every other handled outcome. Unexpected errors propagate as 500
-so the gateway retries.
+Answers: 400 unverifiable/unusable payload, 200 for every handled outcome
+INCLUDING a duplicate delivery. XPay retries any non-2xx up to five times
+(immediate, 1m, 5m, 30m, 2h), so a duplicate that is already applied is
+acknowledged rather than challenged. Unexpected errors propagate as 500 so
+the gateway retries.
 """
 
 import json
@@ -40,23 +41,22 @@ from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from payments.gateways import get_gateway
-from payments.gateways.amounts import (
-    STATUS_FAILURE,
-    STATUS_REFUNDED,
-    STATUS_SUCCESS,
-    STATUS_VOIDED,
-    amount_to_cents,
-    normalize_amount_cents,
-)
-from payments.webhooks import (
-    OUTCOME_DUPLICATE,
-    process_webhook_event,
-    subscription_id_from_merchant_reference,
-)
+from payments.webhooks import process_webhook_event
 
 logger = logging.getLogger(__name__)
 
-SIGNATURE_HEADER = "x-kashier-signature"
+SIGNATURE_HEADER = "XPay-Signature"
+
+EVENT_COMPLETED = "checkout.session.completed"
+EVENT_ASYNC_SUCCEEDED = "checkout.session.async_payment_succeeded"
+EVENT_ASYNC_FAILED = "checkout.session.async_payment_failed"
+EVENT_EXPIRED = "checkout.session.expired"
+
+HANDLED_EVENT_TYPES = frozenset(
+    {EVENT_COMPLETED, EVENT_ASYNC_SUCCEEDED, EVENT_ASYNC_FAILED, EVENT_EXPIRED}
+)
+
+PAYMENT_STATUS_PAID = "paid"
 
 
 @dataclass(frozen=True)
@@ -80,74 +80,92 @@ class WebhookEvent:
     currency: str
 
 
-def _expected_cents(merchant_order_id: str) -> int | None:
-    """
-    The amount we expect for this order, in piasters, from the payment
-    record itself (never from the webhook body).
-    """
-    from payments.models import Subscription
+def event_type_of(raw_body: bytes) -> str:
+    """The event's ``type`` without trusting anything else in the body."""
+    try:
+        body = json.loads(raw_body)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    return str(body.get("type") or "")
 
-    subscription_id = subscription_id_from_merchant_reference(merchant_order_id)
-    if subscription_id is None:
+
+def _amount_cents(value):
+    """``amountTotal`` is already minor units; anything else is unusable."""
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    subscription = Subscription.objects.filter(pk=subscription_id).first()
-    if subscription is None:
-        return None
-    amount, _currency = subscription.charge_amount()
-    return amount_to_cents(amount)
+    return value
 
 
 def build_webhook_event(raw_body: bytes) -> WebhookEvent | None:
     """
-    Turn an ALREADY signature-verified Kashier body into a WebhookEvent.
-    Returns None when the shape is unusable (no data / no transaction id).
+    Turn an ALREADY signature-verified XPay body into a WebhookEvent.
+
+    ``data.object`` is a Checkout Session. The session id is our transaction
+    id (unique per payment attempt, and XPay's own idempotency key), and
+    ``paymentLinkId`` is the link we created for this checkout, which is what
+    payments.Subscription.gateway_reference holds.
+
+    Returns None when the shape is unusable (no session / no session id).
     """
     try:
         body = json.loads(raw_body)
-        data = body["data"]
+        session = body["data"]["object"]
     except (ValueError, KeyError, TypeError):
         return None
-    if not isinstance(data, dict) or data.get("transactionId") in (None, ""):
+    if not isinstance(session, dict):
         return None
 
-    # Kashier echoes our own ``order`` value in orderReference; merchantOrderId
-    # is the dashboard merchant id. Accept either so a payload carrying only
-    # one of them still resolves.
-    merchant_order_id = str(
-        data.get("orderReference") or data.get("merchantOrderId") or ""
-    )
-    status = str(data.get("status") or "").upper()
-    amount_cents, unit = normalize_amount_cents(
-        data.get("amount"), _expected_cents(merchant_order_id)
-    )
+    session_id = session.get("id")
+    if not session_id:
+        return None
+
+    event_type = str(body.get("type") or "")
+    payment_status = str(session.get("paymentStatus") or "").lower()
+    metadata = session.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    success = payment_status == PAYMENT_STATUS_PAID
+    if success:
+        pending = False
+    elif event_type in (EVENT_ASYNC_FAILED, EVENT_EXPIRED):
+        # A Fawry reference that expired unpaid, or a session nobody paid
+        # before it expired: final, and no money moved.
+        pending = False
+    else:
+        # checkout.session.completed with paymentStatus "unpaid": the payer
+        # picked an asynchronous method and has not paid it yet.
+        pending = True
+
+    amount_cents = _amount_cents(session.get("amountTotal"))
+    currency = str(session.get("currency") or "")
     logger.info(
-        "Kashier webhook: event=%s status=%s transaction=%s order=%s "
-        "raw_amount=%s interpreted_as=%s cents=%s",
-        body.get("event"),
-        status,
-        data.get("transactionId"),
-        merchant_order_id,
-        data.get("amount"),
-        unit,
+        "XPay webhook: type=%s paymentStatus=%s session=%s link=%s "
+        "amount=%s %s",
+        event_type,
+        payment_status,
+        session_id,
+        session.get("paymentLinkId"),
         amount_cents,
+        currency,
     )
 
     return WebhookEvent(
-        transaction_id=str(data["transactionId"]),
-        # Left empty on purpose: our gateway_reference is the Kashier
-        # SESSION id, so a Kashier order id must not be matched against it.
-        order_id="",
-        merchant_order_id=merchant_order_id,
-        success=status == STATUS_SUCCESS,
-        pending=status not in (STATUS_SUCCESS, STATUS_FAILURE, STATUS_VOIDED, STATUS_REFUNDED),
-        is_voided=status == STATUS_VOIDED,
-        is_refunded=status == STATUS_REFUNDED,
+        transaction_id=str(session_id),
+        order_id=str(session.get("paymentLinkId") or ""),
+        merchant_order_id=str(metadata.get("merchantOrderId") or ""),
+        success=success,
+        pending=pending,
+        is_voided=False,
+        is_refunded=False,
         amount_cents=amount_cents,
-        currency=str(data.get("currency") or ""),
+        currency=currency,
     )
 
 
-class KashierWebhookView(APIView):
+class XPayWebhookView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
     throttle_classes = []
@@ -159,22 +177,25 @@ class KashierWebhookView(APIView):
 
         # 1) Signature gate. Nothing else runs before this.
         if not get_gateway().verify_webhook_signature(raw_body, signature):
-            logger.warning("Kashier webhook rejected: invalid signature")
+            logger.warning("XPay webhook rejected: invalid signature")
             return HttpResponse(status=400)
 
         # 2) Verified. Only now do we look at the content.
+        event_type = event_type_of(raw_body)
+        if event_type not in HANDLED_EVENT_TYPES:
+            logger.info("XPay webhook ignored: unhandled event type %r", event_type)
+            return HttpResponse(status=200)
+
         event = build_webhook_event(raw_body)
         if event is None:
-            logger.warning("Kashier webhook rejected: unusable payload shape")
+            logger.warning("XPay webhook rejected: unusable payload shape")
             return HttpResponse(status=400)
 
         # 3) Process (idempotent, atomic). See payments/webhooks.py.
         outcome = process_webhook_event(event)
         logger.info(
-            "Kashier webhook processed: transaction=%s outcome=%s",
+            "XPay webhook processed: transaction=%s outcome=%s",
             event.transaction_id,
             outcome,
         )
-        if outcome == OUTCOME_DUPLICATE:
-            return HttpResponse(status=409)
         return HttpResponse(status=200)

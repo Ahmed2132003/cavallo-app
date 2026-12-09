@@ -91,36 +91,6 @@ def initiate_subscription_payment(
     return result["payment_url"]
 
 
-def _reused_payment(subscription: Subscription, result: dict):
-    """
-    The payment of record for a gateway result that REUSED an open session.
-
-    Part KASH1: Kashier allows one open session per merchant, so a retry can
-    be handed the session of an earlier payment that is still pending. That
-    earlier payment is the one the webhook activates, so it is the one whose
-    id the app must poll.
-
-    Returns that original payments.Subscription when it is still pending, or
-    None when this attempt created its own session (the normal case) or the
-    original is already paid or failed - then it must not be reused, the new
-    row stays the record and the gateway's own answer stands.
-    """
-    if not result.get("reused_open_session"):
-        return None
-    session_id = str(result.get("session_id") or result.get("gateway_reference") or "")
-    if not session_id:
-        return None
-    original = (
-        Subscription.objects.filter(gateway_reference=session_id)
-        .exclude(pk=subscription.pk)
-        .order_by("pk")
-        .first()
-    )
-    if original is None or original.status != STATUS_PENDING:
-        return None
-    return original
-
-
 # ---------------------------------------------------------------------
 # BE-07: storage-plan checkout. The amount is ALWAYS computed here.
 # ---------------------------------------------------------------------

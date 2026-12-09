@@ -36,7 +36,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def configured(settings):
-    settings.KASHIER_PAYMENT_API_KEY = SECRET
+    settings.XPAY_WEBHOOK_SECRET = SECRET
     return settings
 
 
@@ -158,21 +158,29 @@ class TestNotASuccessfulPayment:
         assert db_snapshot() == before
         activate_spy.assert_not_called()
 
-    @pytest.mark.parametrize("flag", ["is_voided", "is_refunded"])
-    def test_voided_or_refunded_is_never_activated(self, client, activate_spy, flag):
-        make_pending_payment()
-        before = db_snapshot()
-        payload = build_payload()
-        payload["data"]["status"] = flag.replace("is_", "").upper()
+    @pytest.mark.parametrize(
+        "event_type",
+        ["checkout.session.async_payment_failed", "checkout.session.expired"],
+    )
+    def test_a_final_failure_is_recorded_without_activation(
+        self, client, activate_spy, event_type
+    ):
+        subscription, txn = make_pending_payment()
 
-        response = post_webhook(client, payload)
+        response = post_webhook(
+            client, build_payload(success=False, event_type=event_type)
+        )
 
         assert response.status_code == 200
-        assert db_snapshot() == before
         activate_spy.assert_not_called()
+        txn.refresh_from_db()
+        subscription.refresh_from_db()
+        assert txn.status == "failed"
+        assert subscription.status == "failed"
+        assert FeaturedSubscription.objects.count() == 0
 
     @pytest.mark.parametrize(
-        "field,value", [("amount", "1.00"), ("currency", "USD")]
+        "field,value", [("amountTotal", 1), ("currency", "USD")]
     )
     def test_amount_or_currency_mismatch_is_not_activated(
         self, client, activate_spy, field, value
@@ -180,7 +188,7 @@ class TestNotASuccessfulPayment:
         make_pending_payment()
         before = db_snapshot()
         payload = build_payload()
-        payload["data"][field] = value
+        payload["data"]["object"][field] = value
 
         response = post_webhook(client, payload)
 
