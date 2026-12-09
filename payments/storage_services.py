@@ -92,5 +92,8 @@ def initiate_storage_payment(
             status=STATUS_PENDING,
         )
 
-    payment_url = _start_at_gateway(gateway, subscription, txn)
-    return subscription, payment_url
+    result = _start_at_gateway(gateway, subscription, txn)
+    # Part XPAY1: every attempt creates its own gateway object (XPay: its own
+    # product, price and payment link), so this row is always the payment of
+    # record - the one whose gateway_reference the webhook matches.
+    return subscription, result["payment_url"]

@@ -1,27 +1,35 @@
 """
-Part P-090: Paymob payment webhook.
+Part XPAY1: XPay payment webhook.
 
-POST /api/v1/payments/webhook/paymob/
+POST /api/v1/payments/webhook/xpay/
 
 SECURITY MODEL (architecture Section 28 "webhook spoofing", Section 5
 rule 11): this endpoint is unauthenticated BY NECESSITY (the gateway
 cannot carry a user's JWT), so its whole security rests on verifying the
 gateway's signature before trusting anything in the payload.
 
-* The signature is verified FIRST, on the raw request body, through the
-  configured gateway (get_gateway(), never a concrete provider import).
-  Failure -> HTTP 400 immediately; the payload is not parsed or used.
-* Paymob delivers its HMAC in the ``hmac`` QUERY parameter (not a
-  header); see payments/gateways/paymob.py (P-089).
+* The signature (``XPay-Signature`` header, "t=<unix>,v1=<hex>") is verified
+  FIRST, on the raw request body, through the configured gateway
+  (get_gateway(), never a concrete provider import). Failure -> HTTP 400
+  immediately; the payload is not used. The signature covers the timestamp
+  plus the raw bytes, so a re-serialized body will not verify.
+* Only the four Checkout Session events are acted on. Every other event type
+  (payment_intent.*, charge.*, refund.*, customer.*) is acknowledged with
+  200 and ignored: they carry nothing this app applies, and a non-2xx would
+  make XPay retry a delivery we would never use.
 * CSRF: DRF's APIView is csrf_exempt, and with no authentication classes
   there is no session auth that could re-enable the check.
 
 Once verified and parsed, the event is handed to
 payments.webhooks.process_webhook_event(): idempotency, atomic updates
 and activation through monetization.services.activate_subscription().
-Every handled outcome (activated, duplicate, ignored, unmatched, ...)
-is HTTP 200 so the gateway does not retry; unexpected errors propagate
-as 500 so it does.
+That processing logic is shared with the reconciliation job.
+
+Answers: 400 unverifiable/unusable payload, 200 for every handled outcome
+INCLUDING a duplicate delivery. XPay retries any non-2xx up to five times
+(immediate, 1m, 5m, 30m, 2h), so a duplicate that is already applied is
+acknowledged rather than challenged. Unexpected errors propagate as 500 so
+the gateway retries.
 """
 
 import json
@@ -37,12 +45,29 @@ from payments.webhooks import process_webhook_event
 
 logger = logging.getLogger(__name__)
 
-SIGNATURE_QUERY_PARAM = "hmac"
+SIGNATURE_HEADER = "XPay-Signature"
+
+EVENT_COMPLETED = "checkout.session.completed"
+EVENT_ASYNC_SUCCEEDED = "checkout.session.async_payment_succeeded"
+EVENT_ASYNC_FAILED = "checkout.session.async_payment_failed"
+EVENT_EXPIRED = "checkout.session.expired"
+
+HANDLED_EVENT_TYPES = frozenset(
+    {EVENT_COMPLETED, EVENT_ASYNC_SUCCEEDED, EVENT_ASYNC_FAILED, EVENT_EXPIRED}
+)
+
+PAYMENT_STATUS_PAID = "paid"
 
 
 @dataclass(frozen=True)
 class WebhookEvent:
-    """The fields of Paymob's Transaction Processed callback we use."""
+    """
+    What a VERIFIED payment event says, in provider-neutral terms.
+
+    payments.webhooks.process_webhook_event() and the reconciliation job
+    consume exactly this shape, so there is one implementation of "apply a
+    gateway result" for every provider.
+    """
 
     transaction_id: str
     order_id: str
@@ -55,45 +80,92 @@ class WebhookEvent:
     currency: str
 
 
-def _is_true(value) -> bool:
-    """Fail closed: only a real boolean True / the text "true" counts."""
-    return value is True or (isinstance(value, str) and value.lower() == "true")
+def event_type_of(raw_body: bytes) -> str:
+    """The event's ``type`` without trusting anything else in the body."""
+    try:
+        body = json.loads(raw_body)
+    except (ValueError, TypeError):
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    return str(body.get("type") or "")
 
 
-def _parse_webhook_payload(raw_body: bytes) -> WebhookEvent | None:
+def _amount_cents(value):
+    """``amountTotal`` is already minor units; anything else is unusable."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def build_webhook_event(raw_body: bytes) -> WebhookEvent | None:
     """
-    Extract the event from an ALREADY signature-verified body.
-    Returns None when the shape is unusable (no ``obj`` / no ``id``).
+    Turn an ALREADY signature-verified XPay body into a WebhookEvent.
+
+    ``data.object`` is a Checkout Session. The session id is our transaction
+    id (unique per payment attempt, and XPay's own idempotency key), and
+    ``paymentLinkId`` is the link we created for this checkout, which is what
+    payments.Subscription.gateway_reference holds.
+
+    Returns None when the shape is unusable (no session / no session id).
     """
     try:
-        payload = json.loads(raw_body)
-        obj = payload["obj"]
+        body = json.loads(raw_body)
+        session = body["data"]["object"]
     except (ValueError, KeyError, TypeError):
         return None
-    if not isinstance(obj, dict) or obj.get("id") in (None, ""):
+    if not isinstance(session, dict):
         return None
 
-    order = obj.get("order")
-    if not isinstance(order, dict):
-        order = {}
-    amount_cents = obj.get("amount_cents")
-    if isinstance(amount_cents, bool) or not isinstance(amount_cents, int):
-        amount_cents = None
+    session_id = session.get("id")
+    if not session_id:
+        return None
+
+    event_type = str(body.get("type") or "")
+    payment_status = str(session.get("paymentStatus") or "").lower()
+    metadata = session.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    success = payment_status == PAYMENT_STATUS_PAID
+    if success:
+        pending = False
+    elif event_type in (EVENT_ASYNC_FAILED, EVENT_EXPIRED):
+        # A Fawry reference that expired unpaid, or a session nobody paid
+        # before it expired: final, and no money moved.
+        pending = False
+    else:
+        # checkout.session.completed with paymentStatus "unpaid": the payer
+        # picked an asynchronous method and has not paid it yet.
+        pending = True
+
+    amount_cents = _amount_cents(session.get("amountTotal"))
+    currency = str(session.get("currency") or "")
+    logger.info(
+        "XPay webhook: type=%s paymentStatus=%s session=%s link=%s "
+        "amount=%s %s",
+        event_type,
+        payment_status,
+        session_id,
+        session.get("paymentLinkId"),
+        amount_cents,
+        currency,
+    )
 
     return WebhookEvent(
-        transaction_id=str(obj["id"]),
-        order_id="" if order.get("id") is None else str(order["id"]),
-        merchant_order_id=str(order.get("merchant_order_id") or ""),
-        success=_is_true(obj.get("success")),
-        pending=_is_true(obj.get("pending")),
-        is_voided=_is_true(obj.get("is_voided")),
-        is_refunded=_is_true(obj.get("is_refunded")),
+        transaction_id=str(session_id),
+        order_id=str(session.get("paymentLinkId") or ""),
+        merchant_order_id=str(metadata.get("merchantOrderId") or ""),
+        success=success,
+        pending=pending,
+        is_voided=False,
+        is_refunded=False,
         amount_cents=amount_cents,
-        currency=str(obj.get("currency") or ""),
+        currency=currency,
     )
 
 
-class PaymobWebhookView(APIView):
+class XPayWebhookView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
     throttle_classes = []
@@ -101,23 +173,28 @@ class PaymobWebhookView(APIView):
     def post(self, request):
         # Raw bytes first; request.data is never touched on this path.
         raw_body = request.body
-        signature = request.query_params.get(SIGNATURE_QUERY_PARAM, "")
+        signature = request.headers.get(SIGNATURE_HEADER, "")
 
         # 1) Signature gate. Nothing else runs before this.
         if not get_gateway().verify_webhook_signature(raw_body, signature):
-            logger.warning("Payment webhook rejected: invalid signature")
+            logger.warning("XPay webhook rejected: invalid signature")
             return HttpResponse(status=400)
 
         # 2) Verified. Only now do we look at the content.
-        event = _parse_webhook_payload(raw_body)
+        event_type = event_type_of(raw_body)
+        if event_type not in HANDLED_EVENT_TYPES:
+            logger.info("XPay webhook ignored: unhandled event type %r", event_type)
+            return HttpResponse(status=200)
+
+        event = build_webhook_event(raw_body)
         if event is None:
-            logger.warning("Payment webhook rejected: unusable payload shape")
+            logger.warning("XPay webhook rejected: unusable payload shape")
             return HttpResponse(status=400)
 
         # 3) Process (idempotent, atomic). See payments/webhooks.py.
         outcome = process_webhook_event(event)
         logger.info(
-            "Payment webhook processed: transaction=%s outcome=%s",
+            "XPay webhook processed: transaction=%s outcome=%s",
             event.transaction_id,
             outcome,
         )

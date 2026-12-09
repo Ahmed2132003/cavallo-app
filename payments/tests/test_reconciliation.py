@@ -312,7 +312,7 @@ class TestSingleImplementationAndSchedule:
                 imported.update(alias.name for alias in node.names)
         assert "activate_subscription" not in imported
         assert not any(name.startswith("monetization") for name in imported)
-        assert "payments.gateways.paymob" not in imported
+        assert "payments.gateways.xpay" not in imported
         assigned = {
             target.attr
             for node in ast.walk(tree)

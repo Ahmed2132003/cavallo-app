@@ -1,7 +1,7 @@
 """
 Daily payment reconciliation - Celery Beat job (Part P-091).
 
-WHY: webhooks (P-090) are best-effort. If Paymob's callback never reaches
+WHY: webhooks (P-090) are best-effort. If the gateway's callback never reaches
 us (network issue, downtime, misconfiguration) a payment that genuinely
 succeeded stays ``pending`` locally forever and the business never becomes
 Featured. This job is the safety net (architecture Section 22): it asks

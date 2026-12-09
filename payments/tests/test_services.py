@@ -18,62 +18,97 @@ from payments.tests.fake_gateway import FakeGateway
 
 pytestmark = pytest.mark.django_db
 
-INTENTION_URL = "https://accept.paymob.com/v1/intention/"
-INTENTION_RESPONSE = {
-    "id": "pi_test_0001",
-    "intention_order_id": 4778239,
-    "client_secret": "egy_csk_test_abc123",
-    "status": "intended",
-}
+PRODUCTS_URL = "https://api.xpay.app/products"
+PRICES_URL = "https://api.xpay.app/prices"
+LINKS_URL = "https://api.xpay.app/payment-links"
+LINK_URL = "https://checkout.xpay.app/p/plink_test_0001"
 
 
 @pytest.fixture
-def paymob_settings(settings):
-    settings.PAYMOB_SECRET_KEY = "egy_sk_test_secret"
-    settings.PAYMOB_PUBLIC_KEY = "egy_pk_test_public"
-    settings.PAYMOB_INTEGRATION_ID = "123456"
-    settings.PAYMOB_WEBHOOK_SECRET = "test-hmac-secret"
-    settings.PAYMOB_BASE_URL = "https://accept.paymob.com"
-    settings.PAYMOB_CHECKOUT_BASE_URL = "https://eg.checkout.paymob.com/"
-    settings.PAYMOB_NOTIFICATION_URL = ""
-    settings.PAYMOB_REDIRECTION_URL = ""
-    settings.PAYMOB_TIMEOUT_SECONDS = 5
+def xpay_settings(settings):
+    settings.XPAY_SECRET_KEY = "sk_test_key"
+    settings.XPAY_WEBHOOK_SECRET = "whsec_test_secret"
+    settings.XPAY_BASE_URL = "https://api.xpay.app"
+    settings.XPAY_REDIRECT_URL = ""
+    settings.XPAY_CANCEL_URL = ""
+    settings.XPAY_TIMEOUT_SECONDS = 5
+    settings.XPAY_LINK_TTL_MINUTES = 30
+    settings.XPAY_PRODUCT_NAME = "Cavallo subscription"
     return settings
 
 
-class TestWithMockedPaymob:
+def _add_link_chain(link_id="plink_test_0001"):
+    responses.add(responses.POST, PRODUCTS_URL, json={"id": f"prod_{link_id}"})
+    responses.add(responses.POST, PRICES_URL, json={"id": f"price_{link_id}"})
+    responses.add(
+        responses.POST,
+        LINKS_URL,
+        json={"id": link_id, "url": f"https://checkout.xpay.app/p/{link_id}"},
+        status=201,
+    )
+
+
+class TestWithMockedXPay:
     @responses.activate
-    def test_creates_pending_rows_and_returns_payment_url(self, paymob_settings):
-        responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
-        )
+    def test_creates_pending_rows_and_returns_payment_url(self, xpay_settings):
+        _add_link_chain()
         business = make_business()
         plan = make_plan(price="250.00", currency="EGP")
 
         url = initiate_subscription_payment(business, plan)
 
-        assert url == (
-            "https://eg.checkout.paymob.com/"
-            "?publicKey=egy_pk_test_public&clientSecret=egy_csk_test_abc123"
-        )
+        assert url == LINK_URL
         sub = Subscription.objects.get()
         assert sub.status == "pending"
         assert sub.business == business
         assert sub.plan == plan
-        assert sub.gateway_reference == "4778239"
+        # The payment link is the gateway reference the webhook matches on.
+        assert sub.gateway_reference == "plink_test_0001"
         txn = Transaction.objects.get()
         assert txn.subscription == sub
         assert txn.status == "pending"
         assert txn.transaction_id is None
         assert txn.amount == Decimal("250.00")
         assert txn.currency == "EGP"
-        # The gateway saw this payments.Subscription's reference.
-        body = json.loads(responses.calls[0].request.body)
-        assert body["special_reference"] == f"payments-sub-{sub.pk}"
+
+        product_body = json.loads(responses.calls[0].request.body)
+        assert product_body["metadata"] == {
+            "merchantOrderId": f"payments-sub-{sub.pk}"
+        }
+        price_body = json.loads(responses.calls[1].request.body)
+        assert price_body == {
+            "currency": "EGP",
+            "unitAmount": 25000,
+            "type": "ONE_TIME",
+        }
+        link_body = json.loads(responses.calls[2].request.body)
+        assert link_body["lineItems"] == [
+            {"priceId": "price_plink_test_0001", "quantity": 1}
+        ]
+        assert link_body["metadata"]["merchantOrderId"] == f"payments-sub-{sub.pk}"
 
     @responses.activate
-    def test_http_error_marks_rows_failed_and_reraises(self, paymob_settings):
-        responses.add(responses.POST, INTENTION_URL, json={"detail": "x"}, status=500)
+    def test_a_second_attempt_creates_its_own_link(self, xpay_settings):
+        # Part XPAY1: nothing is shared between attempts, so a Retry can never
+        # land on an earlier payment's gateway object.
+        _add_link_chain("plink_test_first")
+        _add_link_chain("plink_test_second")
+        business = make_business()
+        plan = make_plan(price="250.00", currency="EGP")
+
+        first_url = initiate_subscription_payment(business, plan)
+        second_url = initiate_subscription_payment(business, plan)
+
+        assert first_url == "https://checkout.xpay.app/p/plink_test_first"
+        assert second_url == "https://checkout.xpay.app/p/plink_test_second"
+        assert Subscription.objects.count() == 2
+        assert set(
+            Subscription.objects.values_list("gateway_reference", flat=True)
+        ) == {"plink_test_first", "plink_test_second"}
+
+    @responses.activate
+    def test_http_error_marks_rows_failed_and_reraises(self, xpay_settings):
+        responses.add(responses.POST, PRODUCTS_URL, json={"error": {}}, status=500)
         with pytest.raises(PaymentGatewayError):
             initiate_subscription_payment(make_business(), make_plan())
         sub = Subscription.objects.get()
@@ -84,9 +119,7 @@ class TestWithMockedPaymob:
 
     @responses.activate
     def test_default_unconfigured_state_fails_cleanly(self, settings):
-        settings.PAYMOB_SECRET_KEY = ""
-        settings.PAYMOB_PUBLIC_KEY = ""
-        settings.PAYMOB_INTEGRATION_ID = ""
+        settings.XPAY_SECRET_KEY = ""
         with pytest.raises(PaymentGatewayError, match="not configured"):
             initiate_subscription_payment(make_business(), make_plan())
         assert len(responses.calls) == 0
@@ -108,11 +141,11 @@ class TestGatewayIsSwappable:
 
     @responses.activate
     def test_fake_gateway_selected_by_setting_only(self, settings):
-        # No injection, no Paymob settings: only PAYMENT_GATEWAY changes.
+        # No injection, no XPay settings: only PAYMENT_GATEWAY changes.
         settings.PAYMENT_GATEWAY = "payments.tests.fake_gateway.FakeGateway"
         url = initiate_subscription_payment(make_business(), make_plan())
         assert url.startswith("https://fake-pay.example/checkout/")
-        assert len(responses.calls) == 0  # nothing Paymob-shaped happened
+        assert len(responses.calls) == 0  # nothing provider-shaped happened
 
     def test_bad_gateway_result_is_a_failure(self):
         class BrokenGateway(FakeGateway):
@@ -134,6 +167,7 @@ class TestGatewayIsSwappable:
                 imported.add(node.module or "")
             elif isinstance(node, ast.Import):
                 imported.update(alias.name for alias in node.names)
+        assert "payments.gateways.xpay" not in imported
         assert "payments.gateways.paymob" not in imported
         assert not any(name.startswith("monetization") for name in imported)
 

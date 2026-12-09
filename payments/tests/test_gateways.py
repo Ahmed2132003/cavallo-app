@@ -1,273 +1,336 @@
-"""Tests for the gateway interface and PaymobGateway (P-089 STEP 2).
+"""
+Part XPAY1: the gateway interface and XPayGateway.
 
-HTTP is mocked with ``responses``; request / response shapes follow
-Paymob's documented Intention API. No live Paymob call is ever made.
+Every HTTP call is mocked with ``responses``; nothing ever talks to XPay.
+The signature checks sign with an independent implementation of the
+documented recipe ("<t>." + raw body, HMAC-SHA256 hex, keyed with the
+endpoint's whsec_ secret) so the verifier is not tested against itself.
 """
 
 import hashlib
 import hmac
 import json
+import time
 from decimal import Decimal
 
 import pytest
-import requests
 import responses
 
 from payments.gateways import get_gateway
 from payments.gateways.base import PaymentGateway, PaymentGatewayError
-from payments.gateways.paymob import PaymobGateway, amount_to_cents
+from payments.gateways.xpay import (
+    XPayGateway,
+    amount_to_cents,
+    compute_signature,
+    merchant_reference,
+    parse_signature_header,
+)
 from payments.tests.factories import make_subscription
 
 pytestmark = pytest.mark.django_db
 
-INTENTION_URL = "https://accept.paymob.com/v1/intention/"
-HMAC_SECRET = "test-hmac-secret"
-
-# Shape of Paymob's documented create-intention answer (201).
-INTENTION_RESPONSE = {
-    "id": "pi_test_0001",
-    "intention_order_id": 4778239,
-    "client_secret": "egy_csk_test_abc123",
-    "status": "intended",
-    "confirmed": False,
-    "payment_keys": [],
-}
+BASE_URL = "https://api.xpay.app"
+PRODUCTS_URL = BASE_URL + "/products"
+PRICES_URL = BASE_URL + "/prices"
+LINKS_URL = BASE_URL + "/payment-links"
+SECRET_KEY = "sk_test_abc123"
+WEBHOOK_SECRET = "whsec_test_secret"
 
 
 @pytest.fixture
-def paymob_settings(settings):
-    settings.PAYMOB_SECRET_KEY = "egy_sk_test_secret"
-    settings.PAYMOB_PUBLIC_KEY = "egy_pk_test_public"
-    settings.PAYMOB_INTEGRATION_ID = "123456"
-    settings.PAYMOB_WEBHOOK_SECRET = HMAC_SECRET
-    settings.PAYMOB_BASE_URL = "https://accept.paymob.com"
-    settings.PAYMOB_CHECKOUT_BASE_URL = "https://eg.checkout.paymob.com/"
-    settings.PAYMOB_NOTIFICATION_URL = "https://api.example.com/hooks/paymob/"
-    settings.PAYMOB_REDIRECTION_URL = ""
-    settings.PAYMOB_TIMEOUT_SECONDS = 5
+def xpay_settings(settings):
+    settings.XPAY_SECRET_KEY = SECRET_KEY
+    settings.XPAY_WEBHOOK_SECRET = WEBHOOK_SECRET
+    settings.XPAY_BASE_URL = BASE_URL
+    settings.XPAY_REDIRECT_URL = "https://app.example.com/pay/done"
+    settings.XPAY_CANCEL_URL = ""
+    settings.XPAY_TIMEOUT_SECONDS = 5
+    settings.XPAY_LINK_TTL_MINUTES = 30
+    settings.XPAY_PRODUCT_NAME = "Cavallo subscription"
     return settings
 
 
-def _sent_body():
-    return json.loads(responses.calls[0].request.body)
+@pytest.fixture
+def xpay(xpay_settings):
+    return xpay_settings
+
+
+def _add_successful_chain():
+    responses.add(
+        responses.POST, PRODUCTS_URL, json={"id": "prod_1", "object": "product"}
+    )
+    responses.add(responses.POST, PRICES_URL, json={"id": "price_1", "object": "price"})
+    responses.add(
+        responses.POST,
+        LINKS_URL,
+        json={
+            "id": "plink_test_1",
+            "object": "payment_link",
+            "url": "https://checkout.xpay.app/p/plink_test_1",
+            "active": True,
+        },
+    )
+
+
+class TestGatewaySelection:
+    def test_the_configured_gateway_is_xpay(self, xpay_settings):
+        from django.conf import settings as django_settings
+
+        assert (
+            django_settings.PAYMENT_GATEWAY == "payments.gateways.xpay.XPayGateway"
+        )
+
+    def test_get_gateway_builds_it_and_names_it(self, xpay_settings):
+        gateway = get_gateway()
+        assert isinstance(gateway, XPayGateway)
+        assert isinstance(gateway, PaymentGateway)
+        assert gateway.name == "xpay"
 
 
 class TestInitiatePayment:
     @responses.activate
-    def test_success_returns_url_and_reference(self, paymob_settings):
+    def test_success_returns_the_link_url_and_id(self, xpay):
+        _add_successful_chain()
+        subscription = make_subscription("a")
+
+        result = XPayGateway().initiate_payment(subscription)
+
+        assert result["payment_url"] == "https://checkout.xpay.app/p/plink_test_1"
+        assert result["gateway_reference"] == "plink_test_1"
+        assert result["payment_link_id"] == "plink_test_1"
+        assert len(responses.calls) == 3
+
+    @responses.activate
+    def test_every_call_is_bearer_authenticated(self, xpay):
+        _add_successful_chain()
+        XPayGateway().initiate_payment(make_subscription("a"))
+
+        for call in responses.calls:
+            assert call.request.headers["Authorization"] == f"Bearer {SECRET_KEY}"
+            assert call.request.headers["Content-Type"] == "application/json"
+
+    @responses.activate
+    def test_product_body_carries_our_reference(self, xpay):
+        _add_successful_chain()
+        subscription = make_subscription("a")
+
+        XPayGateway().initiate_payment(subscription)
+
+        body = json.loads(responses.calls[0].request.body)
+        reference = f"payments-sub-{subscription.pk}"
+        assert body["name"] == f"Cavallo subscription {reference}"
+        assert body["metadata"] == {"merchantOrderId": reference}
+
+    @responses.activate
+    def test_price_is_in_minor_units_on_the_new_product(self, xpay):
+        _add_successful_chain()
+        subscription = make_subscription("a")
+
+        XPayGateway().initiate_payment(subscription)
+
+        call = responses.calls[1]
+        assert call.request.url == PRICES_URL + "?productId=prod_1"
+        body = json.loads(call.request.body)
+        assert body == {"currency": "EGP", "unitAmount": 25000, "type": "ONE_TIME"}
+
+    @responses.activate
+    def test_a_decimal_amount_becomes_whole_piasters(self, xpay):
+        _add_successful_chain()
+        subscription = make_subscription("a")
+        subscription.plan.price = Decimal("199.99")
+        subscription.plan.save(update_fields=["price"])
+
+        XPayGateway().initiate_payment(subscription)
+
+        body = json.loads(responses.calls[1].request.body)
+        assert body["unitAmount"] == 19999
+
+    @responses.activate
+    def test_link_body_references_the_price_and_our_metadata(self, xpay):
+        _add_successful_chain()
+        subscription = make_subscription("a")
+
+        XPayGateway().initiate_payment(subscription)
+
+        body = json.loads(responses.calls[2].request.body)
+        assert body["lineItems"] == [{"priceId": "price_1", "quantity": 1}]
+        assert body["afterCompletion"] == {
+            "type": "redirect",
+            "redirect": {"url": "https://app.example.com/pay/done"},
+        }
+        assert body["metadata"] == {
+            "merchantOrderId": f"payments-sub-{subscription.pk}",
+            "paymentId": str(subscription.pk),
+            "businessId": str(subscription.business_id),
+        }
+        assert "expiresAt" in body
+        assert "cancelUrl" not in body
+
+    @responses.activate
+    def test_no_return_url_uses_the_hosted_confirmation(self, xpay):
+        xpay.XPAY_REDIRECT_URL = ""
+        _add_successful_chain()
+
+        XPayGateway().initiate_payment(make_subscription("a"))
+
+        body = json.loads(responses.calls[2].request.body)
+        assert body["afterCompletion"] == {"type": "hosted_confirmation"}
+
+    @responses.activate
+    def test_a_cancel_url_is_sent_when_configured(self, xpay):
+        xpay.XPAY_CANCEL_URL = "https://app.example.com/pay/failed"
+        _add_successful_chain()
+
+        XPayGateway().initiate_payment(make_subscription("a"))
+
+        body = json.loads(responses.calls[2].request.body)
+        assert body["cancelUrl"] == "https://app.example.com/pay/failed"
+
+    def test_missing_secret_raises_before_any_http_call(self, xpay):
+        xpay.XPAY_SECRET_KEY = ""
+        with pytest.raises(PaymentGatewayError, match="XPAY_SECRET_KEY"):
+            XPayGateway().initiate_payment(make_subscription("a"))
+
+    @responses.activate
+    @pytest.mark.parametrize("failing", ["products", "prices", "links"])
+    def test_an_error_answer_at_any_step_raises(self, xpay, failing):
+        responses.add(responses.POST, PRODUCTS_URL, json={"id": "prod_1"})
+        responses.add(responses.POST, PRICES_URL, json={"id": "price_1"})
         responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
+            responses.POST,
+            LINKS_URL,
+            json={"id": "plink_test_1", "url": "https://checkout.xpay.app/p/x"},
         )
-        sub = make_subscription()
-
-        result = PaymobGateway().initiate_payment(sub)
-
-        assert result["gateway_reference"] == "4778239"
-        assert result["payment_url"] == (
-            "https://eg.checkout.paymob.com/"
-            "?publicKey=egy_pk_test_public&clientSecret=egy_csk_test_abc123"
+        url = {"products": PRODUCTS_URL, "prices": PRICES_URL, "links": LINKS_URL}[
+            failing
+        ]
+        responses.replace(
+            responses.POST,
+            url,
+            status=500,
+            json={"error": {"type": "api_error", "code": "internal_error"}},
         )
+
+        with pytest.raises(PaymentGatewayError, match="HTTP 500"):
+            XPayGateway().initiate_payment(make_subscription("a"))
 
     @responses.activate
-    def test_request_matches_documented_contract(self, paymob_settings):
+    def test_a_missing_id_in_the_product_answer_raises(self, xpay):
+        responses.add(responses.POST, PRODUCTS_URL, json={"object": "product"})
+
+        with pytest.raises(PaymentGatewayError, match="product answer is missing id"):
+            XPayGateway().initiate_payment(make_subscription("a"))
+
+    @responses.activate
+    def test_a_link_answer_without_url_raises(self, xpay):
+        responses.add(responses.POST, PRODUCTS_URL, json={"id": "prod_1"})
+        responses.add(responses.POST, PRICES_URL, json={"id": "price_1"})
+        responses.add(responses.POST, LINKS_URL, json={"id": "plink_test_1"})
+
+        with pytest.raises(PaymentGatewayError, match="missing id / url"):
+            XPayGateway().initiate_payment(make_subscription("a"))
+
+    @responses.activate
+    def test_a_non_json_answer_raises(self, xpay):
+        responses.add(responses.POST, PRODUCTS_URL, body="<html>nope</html>")
+
+        with pytest.raises(PaymentGatewayError, match="not JSON"):
+            XPayGateway().initiate_payment(make_subscription("a"))
+
+    @responses.activate
+    def test_a_network_error_raises(self, xpay):
+        import requests
+
         responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
+            responses.POST,
+            PRODUCTS_URL,
+            body=requests.ConnectionError("boom"),
         )
-        sub = make_subscription()
 
-        PaymobGateway().initiate_payment(sub)
+        with pytest.raises(PaymentGatewayError, match="failed"):
+            XPayGateway().initiate_payment(make_subscription("a"))
 
-        request = responses.calls[0].request
-        assert request.headers["Authorization"] == "Token egy_sk_test_secret"
-        body = _sent_body()
-        assert body["amount"] == 25000
-        assert body["currency"] == "EGP"
-        assert body["payment_methods"] == [123456]
-        assert sum(i["amount"] * i["quantity"] for i in body["items"]) == body["amount"]
-        assert body["items"][0]["name"] == sub.plan.name
-        assert body["special_reference"] == f"payments-sub-{sub.pk}"
-        assert body["notification_url"] == "https://api.example.com/hooks/paymob/"
-        assert "redirection_url" not in body  # blank setting -> omitted
-        billing = body["billing_data"]
-        for mandatory in ("first_name", "last_name", "email", "phone_number"):
-            assert billing[mandatory]
-        assert billing["email"] == sub.business.user.email
-        assert billing["phone_number"] == sub.business.phone_number
 
-    @responses.activate
-    def test_no_card_data_is_ever_sent(self, paymob_settings):
-        responses.add(
-            responses.POST, INTENTION_URL, json=INTENTION_RESPONSE, status=201
+class TestMerchantReference:
+    def test_shape_is_unchanged_from_the_previous_provider(self):
+        subscription = make_subscription("a")
+        assert merchant_reference(subscription) == f"payments-sub-{subscription.pk}"
+
+
+class TestSignatureHeaderParsing:
+    def test_reads_t_and_v1(self):
+        assert parse_signature_header("t=1730000000,v1=ABCD") == (
+            "1730000000",
+            "abcd",
         )
-        PaymobGateway().initiate_payment(make_subscription())
 
-        def keys(node):
-            if isinstance(node, dict):
-                for key, value in node.items():
-                    yield key
-                    yield from keys(value)
-            elif isinstance(node, list):
-                for item in node:
-                    yield from keys(item)
-
-        sent_keys = {k.lower() for k in keys(_sent_body())}
-        for forbidden in ("card", "cvv", "cvc", "pan", "expiry", "card_tokens"):
-            assert forbidden not in sent_keys
-
-    def test_amount_to_cents_is_exact(self):
-        assert amount_to_cents(Decimal("249.99")) == 24999
-        assert amount_to_cents(Decimal("0.29")) == 29
-        assert amount_to_cents("250.00") == 25000
-
-    @responses.activate
-    def test_not_configured_raises_without_http(self, settings):
-        settings.PAYMOB_SECRET_KEY = ""
-        settings.PAYMOB_PUBLIC_KEY = ""
-        settings.PAYMOB_INTEGRATION_ID = ""
-        with pytest.raises(PaymentGatewayError, match="not configured"):
-            PaymobGateway().initiate_payment(make_subscription())
-        assert len(responses.calls) == 0
-
-    @responses.activate
-    @pytest.mark.parametrize("status", [400, 401, 404, 500])
-    def test_http_errors_raise(self, paymob_settings, status):
-        responses.add(
-            responses.POST, INTENTION_URL, json={"detail": "nope"}, status=status
-        )
-        with pytest.raises(PaymentGatewayError, match=str(status)):
-            PaymobGateway().initiate_payment(make_subscription())
-
-    @responses.activate
-    def test_network_error_raises(self, paymob_settings):
-        responses.add(
-            responses.POST, INTENTION_URL, body=requests.ConnectionError("down")
-        )
-        with pytest.raises(PaymentGatewayError, match="request failed"):
-            PaymobGateway().initiate_payment(make_subscription())
-
-    @responses.activate
-    def test_unexpected_response_shape_raises(self, paymob_settings):
-        responses.add(responses.POST, INTENTION_URL, json={"id": "x"}, status=201)
-        with pytest.raises(PaymentGatewayError, match="missing"):
-            PaymobGateway().initiate_payment(make_subscription())
-
-
-# Independent, hand-written vector: values in Paymob's documented order,
-# concatenated by hand (booleans lowercase, no separators). It does NOT
-# reuse the implementation's field list, so it pins order and format.
-SIGNED_STRING = (
-    "100"  # amount_cents
-    "2020-03-25T18:36:06.248785"  # created_at
-    "EGP"  # currency
-    "false"  # error_occured
-    "false"  # has_parent_transaction
-    "2556706"  # id
-    "6741"  # integration_id
-    "true"  # is_3d_secure
-    "false"  # is_auth
-    "false"  # is_capture
-    "false"  # is_refunded
-    "true"  # is_standalone_payment
-    "false"  # is_voided
-    "4778239"  # order.id
-    "1234"  # owner
-    "false"  # pending
-    "2346"  # source_data.pan
-    "Visa"  # source_data.sub_type
-    "card"  # source_data.type
-    "true"  # success
-)
-
-
-def _callback_obj():
-    return {
-        "id": 2556706,
-        "pending": False,
-        "amount_cents": 100,
-        "success": True,
-        "is_auth": False,
-        "is_capture": False,
-        "is_standalone_payment": True,
-        "is_voided": False,
-        "is_refunded": False,
-        "is_3d_secure": True,
-        "integration_id": 6741,
-        "has_parent_transaction": False,
-        "order": {"id": 4778239},
-        "created_at": "2020-03-25T18:36:06.248785",
-        "currency": "EGP",
-        "error_occured": False,
-        "owner": 1234,
-        "source_data": {"pan": "2346", "sub_type": "Visa", "type": "card"},
-    }
-
-
-def _sign(text, secret=HMAC_SECRET):
-    return hmac.new(secret.encode(), text.encode(), hashlib.sha512).hexdigest()
-
-
-def _payload(obj=None):
-    return json.dumps({"type": "TRANSACTION", "obj": obj or _callback_obj()}).encode()
+    @pytest.mark.parametrize(
+        "header", ["", "deadbeef", "t=1730000000", "v1=abcd", "t=,v1="]
+    )
+    def test_malformed_headers_are_rejected(self, header):
+        assert parse_signature_header(header) == (None, None)
 
 
 class TestVerifyWebhookSignature:
-    def test_valid_signature(self, paymob_settings):
-        assert PaymobGateway().verify_webhook_signature(
-            _payload(), _sign(SIGNED_STRING)
+    def _body(self):
+        return json.dumps({"type": "checkout.session.completed"}).encode()
+
+    def _header(self, body, secret=WEBHOOK_SECRET, timestamp=None):
+        timestamp = int(time.time()) if timestamp is None else timestamp
+        digest = hmac.new(
+            secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256
+        ).hexdigest()
+        return f"t={timestamp},v1={digest}"
+
+    def test_a_correct_signature_is_accepted(self, xpay):
+        body = self._body()
+        assert XPayGateway().verify_webhook_signature(body, self._header(body)) is True
+
+    def test_a_tampered_body_is_rejected(self, xpay):
+        body = self._body()
+        header = self._header(body)
+        assert (
+            XPayGateway().verify_webhook_signature(body + b" ", header) is False
         )
 
-    def test_tampered_payload_rejected(self, paymob_settings):
-        obj = _callback_obj()
-        obj["amount_cents"] = 1
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(obj), _sign(SIGNED_STRING)
+    def test_another_secret_is_rejected(self, xpay):
+        body = self._body()
+        header = self._header(body, secret="whsec_attacker")
+        assert XPayGateway().verify_webhook_signature(body, header) is False
+
+    def test_an_old_timestamp_is_rejected(self, xpay):
+        body = self._body()
+        header = self._header(body, timestamp=int(time.time()) - 400)
+        assert XPayGateway().verify_webhook_signature(body, header) is False
+
+    def test_a_timestamp_just_inside_the_window_is_accepted(self, xpay):
+        body = self._body()
+        header = self._header(body, timestamp=int(time.time()) - 200)
+        assert XPayGateway().verify_webhook_signature(body, header) is True
+
+    def test_an_unconfigured_secret_rejects_everything(self, xpay):
+        xpay.XPAY_WEBHOOK_SECRET = ""
+        body = self._body()
+        header = self._header(body)
+        assert XPayGateway().verify_webhook_signature(body, header) is False
+
+    @pytest.mark.parametrize("header", ["", "deadbeef", "t=1,v1=zz"])
+    def test_garbage_headers_never_raise(self, xpay, header):
+        assert XPayGateway().verify_webhook_signature(self._body(), header) is False
+
+    def test_compute_signature_matches_the_documented_recipe(self, xpay):
+        body = b'{"a":1}'
+        assert compute_signature(body, "1730000000", WEBHOOK_SECRET) == (
+            hmac.new(
+                WEBHOOK_SECRET.encode(),
+                b'1730000000.{"a":1}',
+                hashlib.sha256,
+            ).hexdigest()
         )
 
-    def test_tampered_success_flag_rejected(self, paymob_settings):
-        obj = _callback_obj()
-        obj["success"] = False
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(obj), _sign(SIGNED_STRING)
-        )
 
-    def test_wrong_secret_rejected(self, paymob_settings):
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(), _sign(SIGNED_STRING, secret="other-secret")
-        )
-
-    def test_empty_secret_never_validates(self, settings):
-        settings.PAYMOB_WEBHOOK_SECRET = ""
-        assert not PaymobGateway().verify_webhook_signature(
-            _payload(), _sign(SIGNED_STRING, secret="")
-        )
-
-    @pytest.mark.parametrize("signature", ["", "not-hex", "0" * 128])
-    def test_bad_signatures_rejected(self, paymob_settings, signature):
-        assert not PaymobGateway().verify_webhook_signature(_payload(), signature)
-
-    @pytest.mark.parametrize("payload", [b"", b"not json", b"[]", b"{}", b'{"obj": 5}'])
-    def test_malformed_payload_never_raises(self, paymob_settings, payload):
-        assert PaymobGateway().verify_webhook_signature(payload, "abc") is False
-
-
-class TestInterface:
-    def test_interface_is_abstract(self):
-        with pytest.raises(TypeError):
-            PaymentGateway()
-
-    def test_subclass_must_implement_both_methods(self):
-        class Half(PaymentGateway):
-            def initiate_payment(self, subscription):
-                return {}
-
-        with pytest.raises(TypeError):
-            Half()
-
-    def test_get_gateway_default_is_paymob(self):
-        assert isinstance(get_gateway(), PaymobGateway)
-
-    def test_get_gateway_is_driven_by_setting(self, settings):
-        settings.PAYMENT_GATEWAY = "payments.tests.fake_gateway.FakeGateway"
-        from payments.tests.fake_gateway import FakeGateway
-
-        assert isinstance(get_gateway(), FakeGateway)
+class TestAmounts:
+    def test_amount_to_cents_never_goes_through_float(self):
+        assert amount_to_cents(Decimal("99.00")) == 9900
+        assert amount_to_cents(Decimal("0.01")) == 1
+        assert amount_to_cents(Decimal("1499")) == 149900

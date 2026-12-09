@@ -88,7 +88,7 @@ def initiate_subscription_payment(
 
     subscription.gateway_reference = str(gateway_reference)
     subscription.save(update_fields=["gateway_reference", "updated_at"])
-    return payment_url
+    return result["payment_url"]
 
 
 # ---------------------------------------------------------------------
@@ -96,7 +96,7 @@ def initiate_subscription_payment(
 # ---------------------------------------------------------------------
 
 
-def _start_at_gateway(gateway: PaymentGateway, subscription, txn) -> str:
+def _start_at_gateway(gateway: PaymentGateway, subscription, txn) -> dict:
     try:
         result = gateway.initiate_payment(subscription)
         payment_url = result["payment_url"]
@@ -118,4 +118,4 @@ def _start_at_gateway(gateway: PaymentGateway, subscription, txn) -> str:
 
     subscription.gateway_reference = str(gateway_reference)
     subscription.save(update_fields=["gateway_reference", "updated_at"])
-    return payment_url
+    return result

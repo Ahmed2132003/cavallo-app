@@ -1,4 +1,4 @@
-"""A trivial second gateway, used to prove nothing is Paymob-specific."""
+"""A trivial second gateway, used to prove nothing is provider-specific."""
 
 from payments.gateways.base import PaymentGateway
 

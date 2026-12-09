@@ -45,7 +45,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def configured(settings):
-    settings.PAYMOB_WEBHOOK_SECRET = SECRET
+    settings.XPAY_WEBHOOK_SECRET = SECRET
     return settings
 
 
@@ -68,6 +68,8 @@ class TestDuplicateDelivery:
         second = post_webhook(client, payload)
 
         assert first.status_code == 200
+        # Part XPAY1: a duplicate is acknowledged with 200 - XPay retries any
+        # non-2xx up to five times, and the event is already applied.
         assert second.status_code == 200
         assert activate_spy.call_count == 1
         assert FeaturedSubscription.objects.count() == 1
@@ -191,16 +193,25 @@ class TestEndToEnd:
     def test_initiate_then_signed_webhook_activates_once(
         self, client, settings, activate_spy
     ):
-        settings.PAYMOB_SECRET_KEY = "egy_sk_test_x"
-        settings.PAYMOB_PUBLIC_KEY = "egy_pk_test_x"
-        settings.PAYMOB_INTEGRATION_ID = "111111"
+        settings.XPAY_SECRET_KEY = "sk_test_e2e"
+        settings.XPAY_BASE_URL = "https://api.xpay.app"
+        settings.XPAY_REDIRECT_URL = "https://app.example.com/pay/done"
+        settings.XPAY_CANCEL_URL = ""
+        settings.XPAY_TIMEOUT_SECONDS = 5
+        settings.XPAY_LINK_TTL_MINUTES = 30
+        settings.XPAY_PRODUCT_NAME = "Cavallo subscription"
+        responses.add(
+            responses.POST, "https://api.xpay.app/products", json={"id": "prod_e2e"}
+        )
+        responses.add(
+            responses.POST, "https://api.xpay.app/prices", json={"id": "price_e2e"}
+        )
         responses.add(
             responses.POST,
-            settings.PAYMOB_BASE_URL.rstrip("/") + "/v1/intention/",
+            "https://api.xpay.app/payment-links",
             json={
-                "id": "intention-1",
-                "intention_order_id": ORDER_ID,
-                "client_secret": "egy_csk_test_abc",
+                "id": "plink_test_e2e",
+                "url": "https://checkout.xpay.app/p/plink_test_e2e",
             },
             status=201,
         )
@@ -210,9 +221,9 @@ class TestEndToEnd:
         initiate_subscription_payment(business, plan)
 
         subscription = Subscription.objects.get(business=business)
-        assert subscription.gateway_reference == str(ORDER_ID)
+        assert subscription.gateway_reference == "plink_test_e2e"
         payload = build_payload(
-            order_id=ORDER_ID,
+            order_id="plink_test_e2e",
             merchant_order_id=f"payments-sub-{subscription.pk}",
         )
 
@@ -247,7 +258,7 @@ class TestBoundaries:
     def test_no_concrete_gateway_is_imported(self):
         for module in (webhooks_module, views_module):
             imported = _imported_modules(_tree(module))
-            assert "payments.gateways.paymob" not in imported
+            assert "payments.gateways.xpay" not in imported
 
     def test_activation_only_through_the_sanctioned_function(self):
         webhooks_tree = _tree(webhooks_module)
@@ -284,7 +295,7 @@ class TestBoundaries:
         assert response.status_code == 200
 
     def test_view_is_open_by_design_and_unthrottled(self):
-        view = views_module.PaymobWebhookView
+        view = views_module.XPayWebhookView
         assert view.authentication_classes == []
         assert view.permission_classes == [AllowAny]
         assert view.throttle_classes == []

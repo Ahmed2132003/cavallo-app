@@ -4,7 +4,7 @@ and the webhook hook that activates the storage plan.
 
 Checkout tests use FakeGateway through settings.PAYMENT_GATEWAY.
 Webhook tests build the pending rows with the service (FakeGateway
-injected) and then post a REAL signed Paymob webhook, so the real HMAC
+injected) and then post a REAL signed Kashier webhook, so the real signature
 check runs. Activation is observed with spies that WRAP the real
 functions.
 """
@@ -14,6 +14,7 @@ from decimal import Decimal
 from unittest import mock
 
 import pytest
+import responses
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -47,7 +48,7 @@ class FailingGateway(FakeGateway):
 
 @pytest.fixture(autouse=True)
 def _webhook_secret(settings):
-    settings.PAYMOB_WEBHOOK_SECRET = SECRET
+    settings.XPAY_WEBHOOK_SECRET = SECRET
 
 
 @pytest.fixture
@@ -120,6 +121,9 @@ def test_regular_plan_checkout_charges_the_server_side_price(fake_gateway):
         "payment_id": payment.pk,
         "checkout_url": f"https://fake-pay.example/checkout/{payment.pk}",
         "amount_egp": "199.00",
+        # Part KASH1 additive fields (FakeGateway keeps the base name).
+        "session_id": f"fake-{payment.pk}",
+        "gateway": "gateway",
     }
     assert payment.kind == KIND_STORAGE
     assert payment.business_id == owner.pk
@@ -410,6 +414,7 @@ def test_duplicate_webhook_does_not_activate_twice(storage_spy):
     second = post_webhook(APIClient(), payload)
 
     assert first.status_code == 200
+    # Part XPAY1: a duplicate is acknowledged with 200 (XPay retries non-2xx).
     assert second.status_code == 200
     assert storage_spy.call_count == 1
     assert (
@@ -444,7 +449,8 @@ def test_amount_mismatch_on_a_custom_payment_is_not_activated(
     owner = make_business("owner")
     payment, quote = _pay(owner, "infinity", 20)  # server amount: 630.00
     payload = _payload(payment, quote)
-    payload["obj"]["amount_cents"] = wrong_cents
+    # A different amount, in the minor units XPay sends.
+    payload["data"]["object"]["amountTotal"] = wrong_cents
 
     response = post_webhook(APIClient(), payload)
 
@@ -455,3 +461,58 @@ def test_amount_mismatch_on_a_custom_payment_is_not_activated(
     assert not StorageSubscription.objects.filter(
         business=owner, status="active"
     ).exists()
+
+# ------------------------------------------------- one link per attempt
+# Part XPAY1: every checkout attempt creates its own XPay product, price and
+# payment link, so there is no shared gateway object to reuse: the row this
+# request created is always the payment of record.
+
+XPAY_PRODUCTS_URL = "https://api.xpay.app/products"
+XPAY_PRICES_URL = "https://api.xpay.app/prices"
+XPAY_LINKS_URL = "https://api.xpay.app/payment-links"
+
+
+@pytest.fixture
+def xpay_gateway(settings):
+    """Route the checkout through the REAL XPay gateway (HTTP mocked)."""
+    settings.PAYMENT_GATEWAY = "payments.gateways.xpay.XPayGateway"
+    settings.XPAY_SECRET_KEY = "sk_test_key"
+    settings.XPAY_BASE_URL = "https://api.xpay.app"
+    settings.XPAY_REDIRECT_URL = "https://app.example.com/pay/done"
+    settings.XPAY_CANCEL_URL = ""
+    settings.XPAY_TIMEOUT_SECONDS = 5
+    settings.XPAY_LINK_TTL_MINUTES = 30
+    settings.XPAY_PRODUCT_NAME = "Cavallo subscription"
+
+
+def _add_link_chain(link_id):
+    responses.add(responses.POST, XPAY_PRODUCTS_URL, json={"id": f"prod_{link_id}"})
+    responses.add(responses.POST, XPAY_PRICES_URL, json={"id": f"price_{link_id}"})
+    responses.add(
+        responses.POST,
+        XPAY_LINKS_URL,
+        json={"id": link_id, "url": f"https://checkout.xpay.app/p/{link_id}"},
+        status=201,
+    )
+
+
+@responses.activate
+def test_each_checkout_attempt_gets_its_own_link(xpay_gateway):
+    make_storage_plan("pro", price_egp="199.00")
+    owner = make_business("owner")
+
+    _add_link_chain("plink_test_first")
+    first = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
+    _add_link_chain("plink_test_second")
+    second = _client_for(owner.user).post(URL, {"plan": "pro"}, format="json")
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["payment_id"] != second.json()["payment_id"]
+    assert first.json()["session_id"] == "plink_test_first"
+    assert second.json()["session_id"] == "plink_test_second"
+    assert (
+        first.json()["checkout_url"] == "https://checkout.xpay.app/p/plink_test_first"
+    )
+    assert first.json()["gateway"] == "xpay"
+    assert first.json()["amount_egp"] == "199.00"

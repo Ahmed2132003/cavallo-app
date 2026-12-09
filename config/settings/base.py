@@ -590,31 +590,32 @@ CHAT_VIDEO_MAX_MB = env.int("CHAT_VIDEO_MAX_MB", default=1024)
 FCM_PROJECT_ID = env("FCM_PROJECT_ID", default="")
 FCM_SERVICE_ACCOUNT_JSON_PATH = env("FCM_SERVICE_ACCOUNT_JSON_PATH", default="")
 
-# Part P-089: payments. The gateway is chosen by a dotted path so the
-# provider can be swapped without touching calling code. Paymob values
-# stay blank until real credentials exist (architecture Section 7 item 3);
-# blank means PaymobGateway.initiate_payment() raises PaymentGatewayError.
-PAYMENT_GATEWAY = env(
-    "PAYMENT_GATEWAY", default="payments.gateways.paymob.PaymobGateway"
-)
-# Legacy auth-token flow; the Intention API does not use it.
-PAYMOB_API_KEY = env("PAYMOB_API_KEY", default="")
-# Sent as "Authorization: Token <secret key>" when creating an intention.
-PAYMOB_SECRET_KEY = env("PAYMOB_SECRET_KEY", default="")
-# Goes into the unified-checkout redirect URL.
-PAYMOB_PUBLIC_KEY = env("PAYMOB_PUBLIC_KEY", default="")
-# Integration id(s) used as payment_methods (must match test/live keys).
-PAYMOB_INTEGRATION_ID = env("PAYMOB_INTEGRATION_ID", default="")
-# The dashboard's HMAC secret (NOT the API key) for webhook verification.
-PAYMOB_WEBHOOK_SECRET = env("PAYMOB_WEBHOOK_SECRET", default="")
-PAYMOB_BASE_URL = env("PAYMOB_BASE_URL", default="https://accept.paymob.com")
-PAYMOB_CHECKOUT_BASE_URL = env(
-    "PAYMOB_CHECKOUT_BASE_URL", default="https://eg.checkout.paymob.com/"
-)
-# Optional per-intention callback / redirect URLs (omitted when blank).
-PAYMOB_NOTIFICATION_URL = env("PAYMOB_NOTIFICATION_URL", default="")
-PAYMOB_REDIRECTION_URL = env("PAYMOB_REDIRECTION_URL", default="")
-PAYMOB_TIMEOUT_SECONDS = env.int("PAYMOB_TIMEOUT_SECONDS", default=15)
+# Part XPAY1: payments. The gateway is chosen by a dotted path so the
+# provider can be swapped without touching calling code. XPay values stay
+# blank until the test-mode credentials exist (architecture Section 7 item
+# 3); blank means XPayGateway.initiate_payment() raises PaymentGatewayError
+# and every webhook is rejected.
+PAYMENT_GATEWAY = env("PAYMENT_GATEWAY", default="payments.gateways.xpay.XPayGateway")
+# Dashboard -> Developer -> API Keys: "sk_test_..." in test mode,
+# "sk_live_..." once the account is approved for live payments. Server-side
+# only; never in the app.
+XPAY_SECRET_KEY = env("XPAY_SECRET_KEY", default="")
+# Dashboard -> Developers -> Webhooks -> the endpoint's signing secret
+# ("whsec_..."). XPay shows it once, when the endpoint is created.
+XPAY_WEBHOOK_SECRET = env("XPAY_WEBHOOK_SECRET", default="")
+# Same host for test and live; the key's prefix decides the mode.
+XPAY_BASE_URL = env("XPAY_BASE_URL", default="https://api.xpay.app")
+# Where the payer lands after a successful payment. Blank = XPay's own
+# confirmation page (no return page needed to take a payment).
+XPAY_REDIRECT_URL = env("XPAY_REDIRECT_URL", default="")
+# Optional: where XPay sends the payer when an attempt fails on its page
+# (declined card, rejected 3DS, local-method timeout).
+XPAY_CANCEL_URL = env("XPAY_CANCEL_URL", default="")
+XPAY_TIMEOUT_SECONDS = env.int("XPAY_TIMEOUT_SECONDS", default=15)
+# How long a payment link stays payable.
+XPAY_LINK_TTL_MINUTES = env.int("XPAY_LINK_TTL_MINUTES", default=30)
+# Name prefix of the per-checkout product a payment link's price hangs on.
+XPAY_PRODUCT_NAME = env("XPAY_PRODUCT_NAME", default="Cavallo subscription")
 
 # ---------------------------------------------------------------------------
 # Part BE-03 - Infinity (custom storage plan) pricing (D4 / D4b). Read at call
