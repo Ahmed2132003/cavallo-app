@@ -180,13 +180,20 @@ img { max-width: 100%; height: auto; }
 
 .brand:hover { text-decoration: none; }
 
+/* The mark is the horse alone, painted in the text context colour through a mask.
+   Light theme: brand blue. Dark theme and the dark footer: white. */
 .brand__mark {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
+  width: 43px;
+  height: 32px;
   display: block;
   flex: 0 0 auto;
+  background-color: var(--brand);
+  -webkit-mask: url("img/cavallo-horse-mask.png") center / contain no-repeat;
+  mask: url("img/cavallo-horse-mask.png") center / contain no-repeat;
 }
+
+[data-theme="dark"] .brand__mark { background-color: #ffffff; }
+.site-footer .brand__mark { background-color: #ffffff; }
 
 .brand__latin {
   color: var(--muted);
@@ -386,20 +393,33 @@ img { max-width: 100%; height: auto; }
 .rings__ring--2 { inset: 15%; opacity: 0.6; }
 .rings__ring--3 { inset: 30%; opacity: 0.35; }
 
+/* No disc behind the horse: the core matches the inner edge of the third ring and
+   holds the same masked mark, so it reads as part of the rings. */
 .rings__core {
   position: relative;
-  width: 46%;
-  height: 46%;
-  border-radius: 50%;
-  background: linear-gradient(135deg, var(--brand-light), var(--brand) 55%, var(--brand-deep));
-  color: #fff;
+  width: 40%;
+  height: 40%;
   display: grid;
   place-items: center;
-  text-align: center;
-  box-shadow: 0 18px 40px rgba(47, 107, 255, 0.35);
+  color: var(--brand);
 }
 
-.rings__core-horse { width: 90%; height: auto; display: block; }
+[data-theme="dark"] .rings__core { color: #ffffff; }
+
+.rings__core-horse {
+  width: 80%;
+  height: auto;
+  aspect-ratio: 705 / 534;
+  display: block;
+  background-color: currentColor;
+  -webkit-mask: url("img/cavallo-horse-mask.png") center / contain no-repeat;
+  mask: url("img/cavallo-horse-mask.png") center / contain no-repeat;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .brand__mark { background-color: #ffffff; }
+  :root:not([data-theme]) .rings__core { color: #ffffff; }
+}
 
 /* ---------- sections ---------- */
 
