@@ -834,6 +834,14 @@ img { max-width: 100%; height: auto; }
 .footer-bottom a { color: var(--footer-muted); }
 .footer-bottom a:hover { color: #fff; }
 
+.footer-address {
+  padding-top: 20px;
+  font-size: 14px;
+  color: var(--footer-muted);
+}
+
+.footer-address strong { color: var(--footer-ink); font-weight: 600; }
+
 /* ---------- policy / document pages ---------- */
 
 .doc-page { padding: 44px 0 70px; }
